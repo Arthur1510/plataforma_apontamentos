@@ -8,10 +8,10 @@ import {
   StatusMedicao,
   STATUS_MEDICAO_OPCOES,
 } from '@/types/orcamento';
-import { formatCurrency } from '@/lib/orcamento-utils';
+import { formatCurrency, resolverApropriacoes, chaveApropriacao } from '@/lib/orcamento-utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { X, Calendar, DollarSign, CheckCircle2, AlertTriangle, Info, ArrowRightLeft } from 'lucide-react';
+import { X, Calendar, DollarSign, CheckCircle2, AlertTriangle, Info, ArrowRightLeft, Split } from 'lucide-react';
 
 interface MedicaoFormModalProps {
   medicaoParaEditar: Medicao | null;
@@ -45,6 +45,7 @@ export function MedicaoFormModal({
     status: StatusMedicao;
     nf: string;
     data_pagamento: string;
+    apropriacao: string; // chave da parcela ('' = rateio proporcional)
   }>(() => {
     if (medicaoParaEditar) {
       const c = contratos.find((item) => item.id === medicaoParaEditar.contrato_id);
@@ -72,6 +73,7 @@ export function MedicaoFormModal({
         status: initialStatus,
         nf: medicaoParaEditar.nf || '',
         data_pagamento: medicaoParaEditar.data_pagamento || '',
+        apropriacao: medicaoParaEditar.apropriacao ? chaveApropriacao(medicaoParaEditar.apropriacao) : '',
       };
     } else {
       const c = contratoPreSelecionado || contratos[0];
@@ -92,6 +94,7 @@ export function MedicaoFormModal({
         status: 'A Medir',
         nf: '',
         data_pagamento: '',
+        apropriacao: '',
       };
     }
   });
@@ -124,6 +127,7 @@ export function MedicaoFormModal({
         status: initialStatus,
         nf: medicaoParaEditar.nf || '',
         data_pagamento: medicaoParaEditar.data_pagamento || '',
+        apropriacao: medicaoParaEditar.apropriacao ? chaveApropriacao(medicaoParaEditar.apropriacao) : '',
       });
     } else {
       const c = contratoPreSelecionado || contratos[0];
@@ -145,6 +149,7 @@ export function MedicaoFormModal({
         status: 'A Medir',
         nf: '',
         data_pagamento: '',
+        apropriacao: '',
       });
     }
   }, [medicaoParaEditar, contratoPreSelecionado, contratos, isOpen]);
@@ -152,6 +157,30 @@ export function MedicaoFormModal({
   const contratoSelecionado = contratos.find((item) => item.id === formData.contrato_id);
 
   if (!isOpen) return null;
+
+  // Parcelas de apropriação do contrato selecionado (vazio = contrato sem rateio)
+  const parcelasContrato = contratoSelecionado ? resolverApropriacoes(contratoSelecionado, []) : [];
+  const parcelaSelecionada = parcelasContrato.find((p) => p.chave === formData.apropriacao) || null;
+
+  // Base de cálculo do percentual: valor vigente da parcela escolhida, ou do contrato inteiro
+  const baseCalculo = (contratoId: string, chave: string): number => {
+    const c = contratos.find((item) => item.id === contratoId);
+    if (!c) return 0;
+    if (chave) {
+      const p = resolverApropriacoes(c, []).find((item) => item.chave === chave);
+      if (p) return p.vigente;
+    }
+    return c.valor_contrato || 0;
+  };
+
+  const handleApropriacaoChange = (chave: string) => {
+    const base = baseCalculo(formData.contrato_id, chave);
+    setFormData((prev) => ({
+      ...prev,
+      apropriacao: chave,
+      valor_medicao: base > 0 ? Number(((base * prev.percentual) / 100).toFixed(2)) : 0,
+    }));
+  };
 
   const handleContratoSelect = (contratoId: string) => {
     const c = contratos.find((item) => item.id === contratoId);
@@ -166,15 +195,16 @@ export function MedicaoFormModal({
         empresa: c.empresa,
         obra: c.obra,
         valor_medicao: novoValor,
+        apropriacao: '',
       }));
     }
   };
 
   // Quando o usuário digita o Percentual (%): calcula o Valor em R$ automaticamente com base no contrato vigente
   const handlePercentualChange = (pctValue: number) => {
-    const c = contratos.find((item) => item.id === formData.contrato_id);
-    const novoValor = c && c.valor_contrato > 0
-      ? Number(((c.valor_contrato * pctValue) / 100).toFixed(2))
+    const base = baseCalculo(formData.contrato_id, formData.apropriacao);
+    const novoValor = base > 0
+      ? Number(((base * pctValue) / 100).toFixed(2))
       : 0;
 
     setFormData((prev) => ({
@@ -186,9 +216,9 @@ export function MedicaoFormModal({
 
   // Quando o usuário digita o Valor em R$: calcula o Percentual (%) automaticamente com base no contrato vigente
   const handleValorChange = (valValue: number) => {
-    const c = contratos.find((item) => item.id === formData.contrato_id);
-    const novoPct = c && c.valor_contrato > 0
-      ? Number(((valValue / c.valor_contrato) * 100).toFixed(2))
+    const base = baseCalculo(formData.contrato_id, formData.apropriacao);
+    const novoPct = base > 0
+      ? Number(((valValue / base) * 100).toFixed(2))
       : 0;
 
     setFormData((prev) => ({
@@ -290,6 +320,12 @@ export function MedicaoFormModal({
       status: statusFinal,
       nf: formData.nf || null,
       data_pagamento: formData.data_pagamento || null,
+      apropriacao: parcelaSelecionada
+        ? {
+            disciplina: parcelaSelecionada.apropriacao.disciplina,
+            subdisciplina: parcelaSelecionada.apropriacao.subdisciplina,
+          }
+        : null,
     });
     onClose();
   };
@@ -419,6 +455,32 @@ export function MedicaoFormModal({
             </div>
           )}
 
+          {/* Parcela de apropriação medida (somente contratos rateados) */}
+          {parcelasContrato.length > 0 && (
+            <div>
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1 flex items-center gap-1.5">
+                <Split className="h-3.5 w-3.5 text-brand-accent" /> Subdisciplina medida
+              </label>
+              <select
+                value={formData.apropriacao}
+                onChange={(e) => handleApropriacaoChange(e.target.value)}
+                className="w-full text-xs font-semibold px-3 py-2 rounded-xl bg-slate-50 dark:bg-brand-surface border border-slate-200 dark:border-brand-surface text-slate-800 dark:text-slate-100 h-9"
+              >
+                <option value="">Todas as parcelas (rateio proporcional)</option>
+                {parcelasContrato.map((p) => (
+                  <option key={p.chave} value={p.chave}>
+                    {p.apropriacao.subdisciplina} · vigente {formatCurrency(p.vigente)} · saldo {formatCurrency(p.saldo)}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                {parcelaSelecionada
+                  ? `O valor vai inteiro para a linha de ${parcelaSelecionada.apropriacao.subdisciplina}; o percentual é sobre a parcela.`
+                  : 'O valor é distribuído entre as subdisciplinas pelo peso de cada parcela no contrato.'}
+              </p>
+            </div>
+          )}
+
           {/* Etapa / Descrição do Marco */}
           <div>
             <label className="text-xs font-semibold text-neutral-700 dark:text-neutral-300 block mb-1">
@@ -493,7 +555,16 @@ export function MedicaoFormModal({
               <div className="p-2 rounded-xl bg-neutral-50/60 dark:bg-brand-accent/10 border border-neutral-200/60 dark:border-brand-accent/20 text-[11px] text-neutral-900 dark:text-neutral-200 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                 <span className="flex items-center gap-1.5 font-medium">
                   <Info className="h-3.5 w-3.5 text-brand-accent shrink-0" />
-                  Base de cálculo: <b>{formatCurrency(contratoSelecionado.valor_contrato)}</b> (Valor Vigente Atual)
+                  Base de cálculo:{' '}
+                  {parcelaSelecionada ? (
+                    <>
+                      <b>{formatCurrency(parcelaSelecionada.vigente)}</b> (parcela de {parcelaSelecionada.apropriacao.subdisciplina})
+                    </>
+                  ) : (
+                    <>
+                      <b>{formatCurrency(contratoSelecionado.valor_contrato)}</b> (Valor Vigente Atual)
+                    </>
+                  )}
                 </span>
                 {(contratoSelecionado.valor_aditivos || 0) !== 0 && (
                   <span className="text-[10px] text-neutral-700 dark:text-neutral-300 font-semibold">
@@ -504,6 +575,16 @@ export function MedicaoFormModal({
             )}
 
             {/* Alerta caso o valor exceda o saldo do contrato */}
+            {contratoSelecionado && parcelaSelecionada &&
+              formData.valor_medicao > parcelaSelecionada.saldo + (medicaoParaEditar?.valor_medicao || 0) + 0.01 && (
+                <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700/50 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0 text-amber-600" />
+                  <span>
+                    Atenção: O valor de <b>{formatCurrency(formData.valor_medicao)}</b> ultrapassa o saldo a medir da parcela de{' '}
+                    {parcelaSelecionada.apropriacao.subdisciplina} (<b>{formatCurrency(parcelaSelecionada.saldo)}</b>).
+                  </span>
+                </div>
+              )}
             {contratoSelecionado &&
               formData.valor_medicao >
                 (contratoSelecionado.saldo_a_medir + (medicaoParaEditar?.valor_medicao || 0)) && (

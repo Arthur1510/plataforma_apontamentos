@@ -115,7 +115,8 @@ CREATE TABLE IF NOT EXISTS public.orcamentos_base (
     valor_tendencia NUMERIC(15, 2),
     justificativa_tendencia TEXT,
     categoria TEXT NOT NULL DEFAULT 'Projeto' CHECK (categoria IN ('Projeto', 'Legalização', 'Qualidade', 'Orçamento', 'Novos Negócios', 'Negócios', 'Obra')),
-    status TEXT NOT NULL DEFAULT 'A contratar'
+    status TEXT NOT NULL DEFAULT 'A contratar',
+    origem TEXT DEFAULT 'orcado'
 );
 
 CREATE TABLE IF NOT EXISTS public.contratos_obras (
@@ -131,6 +132,7 @@ CREATE TABLE IF NOT EXISTS public.contratos_obras (
     valor_aditivos NUMERIC(15, 2) DEFAULT 0,
     aditivos JSONB DEFAULT '[]',
     distrato JSONB,
+    apropriacoes JSONB DEFAULT '[]',
     status TEXT DEFAULT 'Ativo',
     categoria TEXT NOT NULL DEFAULT 'Projeto' CHECK (categoria IN ('Projeto', 'Legalização', 'Qualidade', 'Orçamento', 'Novos Negócios', 'Negócios', 'Obra'))
 );
@@ -150,8 +152,18 @@ CREATE TABLE IF NOT EXISTS public.medicoes_contratos (
     valor_medicao NUMERIC(15, 2) NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'A Medir',
     nf TEXT,
-    data_pagamento DATE
+    data_pagamento DATE,
+    apropriacao JSONB,
+    distribuicao JSONB
 );
+
+-- Colunas do rateio (apropriação) em bancos criados antes desta versão
+-- apropriacoes: [{ disciplina, subdisciplina, valor }] | origem: 'orcado' ou 'nao_orcado'
+-- apropriacao: parcela medida { disciplina, subdisciplina } | distribuicao: rateio congelado da medição
+ALTER TABLE public.contratos_obras ADD COLUMN IF NOT EXISTS apropriacoes JSONB DEFAULT '[]';
+ALTER TABLE public.orcamentos_base ADD COLUMN IF NOT EXISTS origem TEXT DEFAULT 'orcado';
+ALTER TABLE public.medicoes_contratos ADD COLUMN IF NOT EXISTS apropriacao JSONB;
+ALTER TABLE public.medicoes_contratos ADD COLUMN IF NOT EXISTS distribuicao JSONB;
 
 CREATE TABLE IF NOT EXISTS public.disciplinas_cad (
     id TEXT PRIMARY KEY,

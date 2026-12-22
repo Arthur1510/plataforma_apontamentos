@@ -421,6 +421,38 @@ BEGIN
         ALTER TABLE public.contratos_obras ADD COLUMN distrato JSONB;
     END IF;
 
+    -- Apropriação (rateio) do contrato entre linhas do orçamento base: [{ disciplina, subdisciplina, valor }]
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'contratos_obras' AND column_name = 'apropriacoes'
+    ) THEN
+        ALTER TABLE public.contratos_obras ADD COLUMN apropriacoes JSONB DEFAULT '[]';
+    END IF;
+
+    -- Origem da linha do orçamento: 'orcado' (prevista) ou 'nao_orcado' (criada por contrato/aditivo sem linha)
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'orcamentos_base' AND column_name = 'origem'
+    ) THEN
+        ALTER TABLE public.orcamentos_base ADD COLUMN origem TEXT DEFAULT 'orcado';
+    END IF;
+
+    -- Parcela de apropriação medida: { disciplina, subdisciplina } (NULL = rateio proporcional)
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'medicoes_contratos' AND column_name = 'apropriacao'
+    ) THEN
+        ALTER TABLE public.medicoes_contratos ADD COLUMN apropriacao JSONB;
+    END IF;
+
+    -- Rateio congelado de medição realizada sem parcela: [{ disciplina, subdisciplina, valor }]
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'medicoes_contratos' AND column_name = 'distribuicao'
+    ) THEN
+        ALTER TABLE public.medicoes_contratos ADD COLUMN distribuicao JSONB;
+    END IF;
+
     -- Colunas calculadas em Orçamentos Base (Valor Contratado, Saldos e Valor Medido)
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns 

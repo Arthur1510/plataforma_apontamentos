@@ -69,7 +69,8 @@ export const UUID_ID_TABLES: ReadonlySet<TableName> = new Set([
 
 /** Colunas JSON (não arrays Postgres), que precisam de serialização explícita no driver pg. */
 export const JSON_COLUMNS: Partial<Record<TableName, readonly string[]>> = {
-  contratos_obras: ['aditivos', 'distrato'],
+  contratos_obras: ['aditivos', 'distrato', 'apropriacoes'],
+  medicoes_contratos: ['apropriacao', 'distribuicao'],
 };
 
 /** Exclusões em cascata (espelham as FOREIGN KEY ... ON DELETE CASCADE do schema). */

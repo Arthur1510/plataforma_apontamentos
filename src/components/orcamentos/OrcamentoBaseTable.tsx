@@ -89,7 +89,7 @@ export function OrcamentoBaseTable({
 
   const handleAbrirEdicaoTendencia = (item: ItemOrcamento) => {
     setItemParaEditarTendencia(item);
-    setValorTendenciaTemp(item.valor_tendencia != null ? String(item.valor_tendencia) : String(item.orcamento_base || ''));
+    setValorTendenciaTemp(String(item.valor_tendencia ?? item.tendencia_efetiva ?? item.orcamento_base ?? ''));
     setJustificativaTemp(item.justificativa_tendencia || '');
   };
 
@@ -248,8 +248,8 @@ export function OrcamentoBaseTable({
           cmp = (a.orcamento_base || 0) - (b.orcamento_base || 0);
           break;
         case 'valor_tendencia': {
-          const valA = a.valor_tendencia != null ? a.valor_tendencia : (a.orcamento_base || 0);
-          const valB = b.valor_tendencia != null ? b.valor_tendencia : (b.orcamento_base || 0);
+          const valA = a.tendencia_efetiva ?? a.valor_tendencia ?? (a.orcamento_base || 0);
+          const valB = b.tendencia_efetiva ?? b.valor_tendencia ?? (b.orcamento_base || 0);
           cmp = valA - valB;
           break;
         }
@@ -290,7 +290,7 @@ export function OrcamentoBaseTable({
 
     for (const o of orcamentosFiltrados) {
       base += o.orcamento_base || 0;
-      tendencia += o.valor_tendencia != null ? o.valor_tendencia : (o.orcamento_base || 0);
+      tendencia += o.tendencia_efetiva ?? o.valor_tendencia ?? (o.orcamento_base || 0);
       contratado += o.valor_contratado || 0;
       saldoContratar += o.status === 'Cancelado' ? 0 : (o.saldo_a_contratar || 0);
       medido += o.valor_medido || 0;
@@ -446,6 +446,17 @@ export function OrcamentoBaseTable({
               </span>
             )}
           </div>
+
+          {(() => {
+            const naoOrcados = orcamentosFiltrados.filter((o) => o.origem === 'nao_orcado');
+            if (naoOrcados.length === 0) return null;
+            const totalNaoOrcado = naoOrcados.reduce((acc, o) => acc + (Number(o.valor_contratado) || 0), 0);
+            return (
+              <span className="font-bold text-rose-700 dark:text-rose-300 bg-rose-500/10 px-2 py-0.5 rounded-md border border-rose-500/30">
+                Não orçado: {naoOrcados.length} {naoOrcados.length === 1 ? 'item' : 'itens'} · {formatCurrency(totalNaoOrcado)} contratado
+              </span>
+            );
+          })()}
 
           {sortField && (
             <button
@@ -610,8 +621,8 @@ export function OrcamentoBaseTable({
                   const isEstouro = !isCancelado && saldoAContratar < -0.01;
                   const isEconomia = !isCancelado && isContratado && saldoAContratar > 0.01;
 
-                  const valorTendenciaItem = item.valor_tendencia != null ? item.valor_tendencia : item.orcamento_base;
-                  const temTendenciaCustom = item.valor_tendencia != null && item.valor_tendencia !== item.orcamento_base;
+                  const valorTendenciaItem = item.tendencia_efetiva ?? item.valor_tendencia ?? item.orcamento_base;
+                  const temTendenciaCustom = valorTendenciaItem !== item.orcamento_base;
                   const diffTendencia = valorTendenciaItem - item.orcamento_base;
 
                   return (
@@ -636,6 +647,14 @@ export function OrcamentoBaseTable({
                       </td>
                       <td className="py-2.5 px-3.5 text-neutral-600 dark:text-neutral-300 max-w-[180px] break-words">
                         {item.subdisciplina}
+                        {item.origem === 'nao_orcado' && (
+                          <span
+                            title="Linha criada a partir de contrato/aditivo sem previsão no orçamento base (base R$ 0): todo o valor é estouro"
+                            className="ml-1.5 inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/30 align-middle whitespace-nowrap"
+                          >
+                            Não orçado
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3.5 text-right font-bold text-neutral-900 dark:text-white font-mono whitespace-nowrap">
                         {formatCurrency(item.orcamento_base)}

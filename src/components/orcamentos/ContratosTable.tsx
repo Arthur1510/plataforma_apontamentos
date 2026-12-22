@@ -12,7 +12,13 @@ import {
   CATEGORIA_CONTRATO_CONFIG,
   getCategoriaBadgeClass,
 } from '@/types/orcamento';
-import { formatCurrency, formatPercent, getCanonicalObra, getObraStatus } from '@/lib/orcamento-utils';
+import {
+  formatCurrency,
+  formatPercent,
+  getCanonicalObra,
+  getObraStatus,
+  getApropriacoesValidas,
+} from '@/lib/orcamento-utils';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import {
@@ -30,6 +36,19 @@ import {
   List,
   AlertTriangle,
 } from 'lucide-react';
+
+function RateioBadge({ contrato }: { contrato: Contrato }) {
+  const parcelas = getApropriacoesValidas(contrato);
+  if (parcelas.length === 0) return null;
+  return (
+    <span
+      title={parcelas.map((p) => `${p.subdisciplina}: ${formatCurrency(p.valor)}`).join('\n')}
+      className="inline-block ml-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-brand-accent/10 text-brand-accent-hover dark:text-brand-accent-light border border-brand-accent/30 align-middle"
+    >
+      Rateado ({parcelas.length})
+    </span>
+  );
+}
 
 interface ContratosTableProps {
   contratos: Contrato[];
@@ -385,8 +404,9 @@ export function ContratosTable({
                     <h4 className="font-extrabold text-neutral-900 dark:text-white text-sm sm:text-base leading-snug break-words">
                       {c.empresa}
                     </h4>
-                    <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 break-words">
-                      {c.disciplina} • <span className="font-medium text-neutral-700 dark:text-neutral-300">{c.subdisciplina}</span>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-words">
+                      {c.disciplina} • <span className="font-medium text-slate-700 dark:text-slate-300">{c.subdisciplina}</span>
+                      <RateioBadge contrato={c} />
                     </p>
                     {c.num_sienge && (
                       <p className="text-[11px] font-mono text-brand-accent mt-0.5">
@@ -625,9 +645,12 @@ export function ContratosTable({
                         </div>
                       </td>
 
-                      <td className="py-2.5 px-3 text-neutral-600 dark:text-neutral-300 max-w-[180px] break-words">
-                        <span className="font-semibold text-neutral-800 dark:text-neutral-200">{c.disciplina}</span>
-                        <span className="block text-[11px] text-neutral-500">{c.subdisciplina}</span>
+                      <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300 max-w-[180px] break-words">
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">{c.disciplina}</span>
+                        <span className="block text-[11px] text-slate-500">
+                          {c.subdisciplina}
+                          <RateioBadge contrato={c} />
+                        </span>
                       </td>
 
                       <td className="py-2.5 px-3 text-right font-bold text-neutral-900 dark:text-white font-mono whitespace-nowrap">

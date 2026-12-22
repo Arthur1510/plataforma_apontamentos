@@ -101,7 +101,7 @@ export function ExportModal({
       o.disciplina,
       o.subdisciplina,
       o.orcamento_base.toFixed(2),
-      (o.valor_tendencia != null ? o.valor_tendencia : o.orcamento_base).toFixed(2),
+      Number(o.tendencia_efetiva ?? o.valor_tendencia ?? o.orcamento_base).toFixed(2),
       o.justificativa_tendencia || '',
       o.valor_contratado.toFixed(2),
       o.saldo_a_contratar.toFixed(2),

@@ -44,6 +44,39 @@ async function upsertWithFallback(store: TableStore, table: TableName, full: Row
   await store.upsert(table, [base]);
 }
 
+/**
+ * Colunas do rateio (apropriação) gravadas numa atualização à parte: se o banco ainda não tiver
+ * a coluna, o resto do registro (aditivos, distrato etc.) continua sendo salvo normalmente.
+ */
+const optionalCols: Record<string, boolean> = {};
+
+async function updateOptionalColumn(
+  store: TableStore,
+  table: TableName,
+  id: string,
+  col: string,
+  value: unknown,
+  hasValue: boolean
+): Promise<void> {
+  const key = `${table}.${col}`;
+  if (optionalCols[key] === false) {
+    if (hasValue) {
+      console.warn(`Coluna "${col}" ausente em ${table}. Rode a migração do schema.sql para persistir esse dado (registro ${id}).`);
+    }
+    return;
+  }
+  try {
+    await store.update(table, { [col]: value }, [{ col: 'id', op: 'eq', value: id }]);
+    optionalCols[key] = true;
+  } catch (err) {
+    if (!isMissingColumn(err)) throw err;
+    optionalCols[key] = false;
+    if (hasValue) {
+      console.warn(`Coluna "${col}" ausente em ${table}. Rode a migração do schema.sql para persistir esse dado (registro ${id}).`);
+    }
+  }
+}
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export async function fetchOrcamentoData(): Promise<OrcamentoData> {
   const store = await getStore();
@@ -98,6 +131,8 @@ export async function fetchOrcamentoData(): Promise<OrcamentoData> {
     saldo_medicao: Number(orc.saldo_medicao) || 0,
     categoria: orc.categoria || 'Projeto',
     status: orc.status || 'A contratar',
+    // undefined = coluna ainda não existe no banco (o app mantém o valor do cache local)
+    origem: orc.origem === undefined ? undefined : orc.origem || 'orcado',
   }));
 
   const contratos: Contrato[] = ctRaw.map((c: any) => ({
@@ -112,6 +147,7 @@ export async function fetchOrcamentoData(): Promise<OrcamentoData> {
       c.valor_original !== undefined && c.valor_original !== null ? Number(c.valor_original) : Number(c.valor_contrato) || 0,
     valor_aditivos: Number(c.valor_aditivos) || 0,
     aditivos: Array.isArray(c.aditivos) ? c.aditivos : [],
+    apropriacoes: Array.isArray(c.apropriacoes) ? c.apropriacoes : [],
     valor_medido: 0,
     saldo_a_medir: Number(c.valor_contrato) || 0,
     percentual_medido: 0,
@@ -135,6 +171,9 @@ export async function fetchOrcamentoData(): Promise<OrcamentoData> {
     status: m.status || 'A Medir',
     nf: m.nf || null,
     data_pagamento: m.data_pagamento || null,
+    // undefined = coluna ainda não existe no banco (o app mantém o valor do cache local)
+    apropriacao: m.apropriacao === undefined ? undefined : m.apropriacao || null,
+    distribuicao: m.distribuicao === undefined ? undefined : m.distribuicao || null,
   }));
 
   // Reconciliação automática: toda Obra presente em orçamentos, contratos ou medições
@@ -263,7 +302,10 @@ export async function saveContrato(contrato: Contrato): Promise<void> {
     status: contrato.status || 'Ativo',
     distrato: contrato.distrato || null,
   };
-  await upsertWithFallback(await getStore(), 'contratos_obras', full, base);
+  const store = await getStore();
+  await upsertWithFallback(store, 'contratos_obras', full, base);
+  const apropriacoes = contrato.apropriacoes || [];
+  await updateOptionalColumn(store, 'contratos_obras', contrato.id, 'apropriacoes', apropriacoes, apropriacoes.length > 0);
 }
 
 /** Exclui o contrato e as medições vinculadas. */
@@ -294,6 +336,10 @@ export async function saveMedicao(medicao: Medicao): Promise<void> {
       data_pagamento: medicao.data_pagamento || null,
     },
   ]);
+  const apropriacao = medicao.apropriacao || null;
+  const distribuicao = medicao.distribuicao?.length ? medicao.distribuicao : null;
+  await updateOptionalColumn(store, 'medicoes_contratos', medicao.id, 'apropriacao', apropriacao, Boolean(apropriacao));
+  await updateOptionalColumn(store, 'medicoes_contratos', medicao.id, 'distribuicao', distribuicao, Boolean(distribuicao));
 }
 
 export async function deleteMedicao(id: string): Promise<void> {
@@ -332,7 +378,10 @@ export async function saveOrcamentoItem(item: ItemOrcamento): Promise<void> {
       item.valor_tendencia !== undefined && item.valor_tendencia !== null ? Number(item.valor_tendencia) : null,
     justificativa_tendencia: item.justificativa_tendencia || null,
   };
-  await upsertWithFallback(await getStore(), 'orcamentos_base', full, base);
+  const store = await getStore();
+  await upsertWithFallback(store, 'orcamentos_base', full, base);
+  const origem = item.origem || 'orcado';
+  await updateOptionalColumn(store, 'orcamentos_base', base.id, 'origem', origem, origem !== 'orcado');
 }
 
 export async function deleteOrcamentoItem(id: string): Promise<void> {

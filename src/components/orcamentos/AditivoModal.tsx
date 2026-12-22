@@ -5,8 +5,20 @@ import {
   Contrato,
   AditivoContrato,
   TipoAditivo,
+  ItemOrcamento,
+  Obra,
+  Disciplina,
+  Subdisciplina,
+  ReferenciaApropriacao,
 } from '@/types/orcamento';
-import { formatCurrency } from '@/lib/orcamento-utils';
+import {
+  formatCurrency,
+  getCanonicalObra,
+  normalizeText,
+  resolverApropriacoes,
+  resolverLinhaApropriacao,
+  getOrcamentoPrincipalDoContrato,
+} from '@/lib/orcamento-utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -17,10 +29,16 @@ import {
   AlertCircle,
   TrendingUp,
   TrendingDown,
+  Split,
 } from 'lucide-react';
 
 interface AditivoModalProps {
   contrato: Contrato | null;
+  orcamentos?: ItemOrcamento[];
+  obras?: Obra[];
+  disciplinas?: Disciplina[];
+  subdisciplinas?: Subdisciplina[];
+  onCriarSubdisciplinas?: (refs: ReferenciaApropriacao[]) => void;
   isOpen: boolean;
   onClose: () => void;
   onSalvarAditivo: (contratoId: string, aditivo: Omit<AditivoContrato, 'id' | 'contrato_id'>) => void;
@@ -28,6 +46,11 @@ interface AditivoModalProps {
 
 export function AditivoModal({
   contrato,
+  orcamentos = [],
+  obras = [],
+  disciplinas = [],
+  subdisciplinas = [],
+  onCriarSubdisciplinas,
   isOpen,
   onClose,
   onSalvarAditivo,
@@ -38,6 +61,10 @@ export function AditivoModal({
   const [dataInput, setDataInput] = useState<string>(new Date().toISOString().split('T')[0]);
   const [novoPrazoInput, setNovoPrazoInput] = useState<string>('');
   const [descricaoInput, setDescricaoInput] = useState<string>('');
+  // Destino do valor: '' = proporcional / linha atual; 'p:<chave>' parcela; 'o:<id>' outra linha; '__nova__'
+  const [destino, setDestino] = useState<string>('');
+  const [novaDisciplina, setNovaDisciplina] = useState<string>('');
+  const [novaSubdisciplina, setNovaSubdisciplina] = useState<string>('');
 
   useEffect(() => {
     if (isOpen) {
@@ -47,8 +74,11 @@ export function AditivoModal({
       setDataInput(new Date().toISOString().split('T')[0]);
       setNovoPrazoInput('');
       setDescricaoInput('');
+      setDestino('');
+      setNovaDisciplina(contrato?.disciplina || '');
+      setNovaSubdisciplina('');
     }
-  }, [isOpen]);
+  }, [isOpen, contrato?.disciplina]);
 
   if (!isOpen || !contrato) return null;
 
@@ -63,6 +93,33 @@ export function AditivoModal({
   const novoValorContrato = valorOriginal + somaAditivosAtuais + valorFinalAditivo;
   const novoSaldoAMedir = Math.max(0, novoValorContrato - (contrato.valor_medido || 0));
 
+  // --- Destino do valor (aditivo direcionado) ---
+  const canonObra = getCanonicalObra(contrato.obra, obras);
+  const linhasDaObra = orcamentos.filter((o) => getCanonicalObra(o.obra || o.nome_obra, obras) === canonObra);
+  const parcelas = resolverApropriacoes(contrato, linhasDaObra, obras);
+  const isRateado = parcelas.length > 0;
+  const linhaPrincipal = isRateado ? undefined : getOrcamentoPrincipalDoContrato(contrato, linhasDaObra, obras);
+  const idsJaAtendidos = new Set(
+    isRateado ? parcelas.map((p) => p.orcamento?.id).filter(Boolean) : linhaPrincipal ? [linhaPrincipal.id] : []
+  );
+  const outrasLinhas = linhasDaObra.filter((o) => !idsJaAtendidos.has(o.id) && o.status !== 'Cancelado');
+
+  const destinoRef: ReferenciaApropriacao | null = (() => {
+    if (destino.startsWith('p:')) {
+      const p = parcelas.find((item) => `p:${item.chave}` === destino);
+      return p ? { disciplina: p.apropriacao.disciplina, subdisciplina: p.apropriacao.subdisciplina } : null;
+    }
+    if (destino.startsWith('o:')) {
+      const o = linhasDaObra.find((item) => `o:${item.id}` === destino);
+      return o ? { disciplina: o.disciplina, subdisciplina: o.subdisciplina || o.disciplina } : null;
+    }
+    if (destino === '__nova__' && novaDisciplina.trim() && novaSubdisciplina.trim()) {
+      return { disciplina: novaDisciplina.trim(), subdisciplina: novaSubdisciplina.trim().toUpperCase() };
+    }
+    return null;
+  })();
+  const linhaDestino = destinoRef ? resolverLinhaApropriacao(destinoRef, linhasDaObra) : null;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -76,13 +133,30 @@ export function AditivoModal({
       return;
     }
 
+    const temValor = tipo === 'Valor' || tipo === 'Misto';
+    if (temValor && destino === '__nova__' && !destinoRef) {
+      alert('Informe a disciplina e o nome da nova subdisciplina que recebe o aditivo.');
+      return;
+    }
+
     if (novoValorContrato < (contrato.valor_medido || 0)) {
       if (!confirm(`Atenção: A supressão faz o novo valor do contrato (${formatCurrency(novoValorContrato)}) ficar menor que o já medido (${formatCurrency(contrato.valor_medido)}). Deseja continuar?`)) {
         return;
       }
     }
 
+    const apropriacao = temValor ? destinoRef : null;
+    if (apropriacao && destino === '__nova__') {
+      const existe = subdisciplinas.some(
+        (sd) =>
+          normalizeText(sd.disciplina) === normalizeText(apropriacao.disciplina) &&
+          normalizeText(sd.subdisciplina) === normalizeText(apropriacao.subdisciplina)
+      );
+      if (!existe) onCriarSubdisciplinas?.([apropriacao]);
+    }
+
     onSalvarAditivo(contrato.id, {
+      apropriacao,
       numero: proximoNumero,
       data: dataInput,
       tipo,
@@ -204,6 +278,82 @@ export function AditivoModal({
                     required
                   />
                 </div>
+              </div>
+
+              {/* Destino do valor */}
+              <div>
+                <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1 flex items-center gap-1.5">
+                  <Split className="h-3.5 w-3.5 text-brand-accent" /> Destino do valor
+                </label>
+                <select
+                  value={destino}
+                  onChange={(e) => setDestino(e.target.value)}
+                  className="w-full text-xs font-semibold px-3 py-2 rounded-xl bg-white dark:bg-brand border border-slate-200 dark:border-brand-surface text-slate-800 dark:text-slate-100 h-9"
+                >
+                  <option value="">
+                    {isRateado
+                      ? 'Rateio proporcional entre as parcelas do contrato'
+                      : `Mesma linha do contrato${linhaPrincipal ? ` (${linhaPrincipal.subdisciplina})` : ''}`}
+                  </option>
+                  {isRateado && (
+                    <optgroup label="Parcela do contrato">
+                      {parcelas.map((p) => (
+                        <option key={p.chave} value={`p:${p.chave}`}>
+                          {p.apropriacao.disciplina} › {p.apropriacao.subdisciplina}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {outrasLinhas.length > 0 && (
+                    <optgroup label="Outra linha do orçamento da obra">
+                      {outrasLinhas.map((o) => (
+                        <option key={o.id} value={`o:${o.id}`}>
+                          {o.disciplina} › {o.subdisciplina}
+                          {o.origem === 'nao_orcado' ? ' (não orçado)' : ''}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <option value="__nova__">+ Nova subdisciplina (fora do orçamento)…</option>
+                </select>
+
+                {destino === '__nova__' && (
+                  <div className="grid grid-cols-2 gap-2 mt-2">
+                    <select
+                      value={novaDisciplina}
+                      onChange={(e) => setNovaDisciplina(e.target.value)}
+                      className="text-xs font-semibold px-2 rounded-lg bg-white dark:bg-brand border border-slate-200 dark:border-brand-surface text-slate-800 dark:text-slate-100 h-9"
+                    >
+                      <option value="">Disciplina</option>
+                      {disciplinas.map((d) => (
+                        <option key={d.id} value={d.disciplina}>
+                          {d.disciplina}
+                        </option>
+                      ))}
+                      {novaDisciplina && !disciplinas.some((d) => normalizeText(d.disciplina) === normalizeText(novaDisciplina)) && (
+                        <option value={novaDisciplina}>{novaDisciplina}</option>
+                      )}
+                    </select>
+                    <Input
+                      value={novaSubdisciplina}
+                      onChange={(e) => setNovaSubdisciplina(e.target.value.toUpperCase())}
+                      placeholder="Nome da subdisciplina"
+                      className="text-xs h-9 rounded-lg bg-white dark:bg-brand font-semibold"
+                    />
+                  </div>
+                )}
+
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 leading-tight">
+                  {!destinoRef
+                    ? isRateado
+                      ? 'O valor é distribuído entre as parcelas na proporção do valor original de cada uma.'
+                      : 'O valor soma na linha que o contrato já atende.'
+                    : linhaDestino
+                    ? `O valor soma só na linha ${linhaDestino.disciplina} › ${linhaDestino.subdisciplina}${
+                        linhaDestino.origem === 'nao_orcado' ? ' (não orçado)' : ''
+                      }. ${isRateado ? '' : 'O contrato passa a ser rateado entre a linha atual e esta.'}`
+                    : 'Esta subdisciplina não tem linha no orçamento: ao salvar, será oferecido criar uma linha "Não orçado" (base R$ 0), onde o valor aparece como estouro.'}
+                </p>
               </div>
             </div>
           )}

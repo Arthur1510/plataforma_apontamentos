@@ -379,18 +379,17 @@ export function RelatorioOrcamentoPdfModal({
             return false;
           }
           const hasJustificativa = !!(o.justificativa_tendencia && o.justificativa_tendencia.trim() !== '');
+          const tendEfetiva = o.tendencia_efetiva ?? o.valor_tendencia;
           const hasCustomValor =
-            o.valor_tendencia !== undefined &&
-            o.valor_tendencia !== null &&
-            Number(o.valor_tendencia) !== Number(o.orcamento_base);
+            tendEfetiva !== undefined &&
+            tendEfetiva !== null &&
+            Number(tendEfetiva) !== Number(o.orcamento_base);
           return hasJustificativa || hasCustomValor;
         })
         .map((o) => {
           const base = Number(o.orcamento_base) || 0;
-          const tend =
-            o.valor_tendencia !== undefined && o.valor_tendencia !== null
-              ? Number(o.valor_tendencia)
-              : base;
+          const tendEfetiva = o.tendencia_efetiva ?? o.valor_tendencia;
+          const tend = tendEfetiva !== undefined && tendEfetiva !== null ? Number(tendEfetiva) : base;
           const desvio = tend - base;
           return {
             id: o.id,

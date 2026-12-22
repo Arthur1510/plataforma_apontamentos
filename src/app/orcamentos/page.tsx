@@ -16,12 +16,21 @@ import {
   StatusOrcamento,
   AditivoContrato,
   DistratoInfo,
+  ReferenciaApropriacao,
   normalizeCategoria,
 } from '@/types/orcamento';
 import {
   recalculateContratos,
   recalculateOrcamentos,
-  isContratoMatchOrcamento,
+  getParticipacaoContrato,
+  getLinhasNaoOrcadasDoContrato,
+  getApropriacoesValidas,
+  congelarRateioAditivos,
+  garantirParcelasDosAditivos,
+  congelarRateioMedicoes,
+  garantirParcelasDasMedicoes,
+  getReferenciaPrincipalDoContrato,
+  chaveApropriacao,
   getCanonicalObra,
   normalizeText,
   calculateCurvaDesembolso,
@@ -236,20 +245,41 @@ export default function OrcamentosPage() {
             if (!local) return cc;
             const hasCloudAditivos = Array.isArray(cc.aditivos) && cc.aditivos.length > 0;
             const hasLocalAditivos = Array.isArray(local.aditivos) && local.aditivos.length > 0;
+            const hasCloudApropriacoes = Array.isArray(cc.apropriacoes) && cc.apropriacoes.length > 0;
+            const hasLocalApropriacoes = Array.isArray(local.apropriacoes) && local.apropriacoes.length > 0;
             return {
               ...cc,
               valor_original: cc.valor_original ?? local.valor_original ?? cc.valor_contrato,
               aditivos: hasCloudAditivos ? cc.aditivos : (hasLocalAditivos ? local.aditivos : []),
+              apropriacoes: hasCloudApropriacoes ? cc.apropriacoes : (hasLocalApropriacoes ? local.apropriacoes : []),
               distrato: cc.distrato || local.distrato || null,
               status: (cc.status && cc.status !== 'Ativo') ? cc.status : (local.status || cc.status || 'Ativo'),
             };
           });
 
-          const mergedOrcamentos = [...(cloud.orcamentos || [])];
+          // Se a coluna `origem` ainda não existe no banco (valor undefined), mantém a marca do cache local
+          const localOrcMap = new Map<string, ItemOrcamento>();
+          (localOrcamentosSalvos || []).forEach((lo: ItemOrcamento) => {
+            if (lo && lo.id) localOrcMap.set(String(lo.id).trim().toUpperCase(), lo);
+          });
+          const mergedOrcamentos = (cloud.orcamentos || []).map((co) => {
+            if (co.origem !== undefined) return co;
+            const local = localOrcMap.get(String(co.id).trim().toUpperCase());
+            return { ...co, origem: local?.origem ?? 'orcado' };
+          });
           const obrasVigentes = cloud.obras || [];
 
           // Normaliza medições: se tiver data_pagamento e não for 'Pago' nem 'Cancelado', define como 'A Pagar'
-          const cloudMedicoes = (cloud.medicoes || []).map((m: Medicao) => {
+          // Se as colunas `apropriacao`/`distribuicao` ainda não existem no banco (undefined), mantém o cache local
+          const localMedMap = new Map<string, Medicao>();
+          (localMedicoesSalvos || []).forEach((lm: Medicao) => {
+            if (lm && lm.id) localMedMap.set(String(lm.id).trim().toUpperCase(), lm);
+          });
+          const cloudMedicoes = (cloud.medicoes || []).map((cm: Medicao) => {
+            let m = cm;
+            const local = localMedMap.get(String(cm.id).trim().toUpperCase());
+            if (cm.apropriacao === undefined) m = { ...m, apropriacao: local?.apropriacao ?? null };
+            if (cm.distribuicao === undefined) m = { ...m, distribuicao: local?.distribuicao ?? null };
             if (m.data_pagamento && m.status !== 'Pago' && m.status !== 'Cancelado' && (m.status as any) !== 'Cancelada') {
               return { ...m, status: 'A Pagar' as StatusMedicao };
             }
@@ -316,23 +346,145 @@ export default function OrcamentosPage() {
     [selectedContratoDetail, obras]
   );
 
+  // --- LINHAS NÃO ORÇADAS ---
+  // Oferece criar, no orçamento base, linhas zeradas para as subdisciplinas do contrato que não têm linha.
+  // O valor contratado nelas aparece como estouro (base R$ 0). Se o usuário recusar, o valor fica
+  // registrado no contrato como "fora do orçamento".
+  // Congela o rateio das medições já realizadas do contrato, com o rateio de ANTES da mudança:
+  // parcelas incluídas (ou pesos alterados) depois não redistribuem o que já foi medido/pago.
+  const congelarMedicoesDoContrato = (
+    cAntigo: Contrato | undefined
+  ): { lista: Medicao[]; alteradas: Medicao[] } => {
+    if (!cAntigo) return { lista: medicoes, alteradas: [] };
+    const principal = getApropriacoesValidas(cAntigo).length
+      ? null
+      : getReferenciaPrincipalDoContrato(cAntigo, orcamentos, obras);
+    const alteradas = congelarRateioMedicoes(cAntigo, medicoes, orcamentos, obras, principal);
+    if (alteradas.length === 0) return { lista: medicoes, alteradas };
+    const porId = new Map(alteradas.map((m) => [m.id, m]));
+    return { lista: medicoes.map((m) => porId.get(m.id) || m), alteradas };
+  };
+
+  const persistirMedicoesCongeladas = (alteradas: Medicao[]) => {
+    alteradas.forEach((m) =>
+      saveMedicao(m).catch((err) => console.warn('Erro ao gravar rateio congelado da medição no banco de dados:', err))
+    );
+  };
+
+  const oferecerLinhasNaoOrcadas = (
+    contrato: Contrato,
+    baseOrcamentos: ItemOrcamento[]
+  ): { orcamentos: ItemOrcamento[]; novas: ItemOrcamento[] } => {
+    const faltantes = getLinhasNaoOrcadasDoContrato(contrato, baseOrcamentos, obras);
+    if (faltantes.length === 0) return { orcamentos: baseOrcamentos, novas: [] };
+
+    const lista = faltantes.map((f) => `• ${f.disciplina} › ${f.subdisciplina}`).join('\n');
+    const plural = faltantes.length > 1;
+    const confirma = confirm(
+      `${plural ? 'Estas subdisciplinas não têm' : 'Esta subdisciplina não tem'} linha no orçamento base da obra ${contrato.obra}:\n\n${lista}\n\n` +
+        `Criar ${plural ? 'as linhas' : 'a linha'} como "Não orçado" (orçamento base R$ 0)? O valor contratado aparecerá como estouro.\n\n` +
+        `Se cancelar, o valor fica registrado apenas no contrato, como "fora do orçamento".`
+    );
+    if (!confirma) return { orcamentos: baseOrcamentos, novas: [] };
+
+    let maxNum = 0;
+    baseOrcamentos.forEach((o) => {
+      const match = String(o.id).match(/\d+/);
+      if (match) maxNum = Math.max(maxNum, parseInt(match[0], 10));
+    });
+    const idsUsados = new Set(baseOrcamentos.map((o) => String(o.id).trim().toUpperCase()));
+    const canon = getCanonicalObra(contrato.obra, obras);
+    const obraInfo = obras.find((o) => getCanonicalObra(o.codigo, obras) === canon);
+
+    const novas: ItemOrcamento[] = faltantes.map((f) => {
+      let id = '';
+      do {
+        maxNum += 1;
+        id = `ORC${String(maxNum).padStart(3, '0')}`;
+      } while (idsUsados.has(id));
+      idsUsados.add(id);
+      return {
+        id,
+        obra: contrato.obra,
+        nome_obra: obraInfo?.nome || contrato.obra,
+        disciplina: f.disciplina,
+        subdisciplina: f.subdisciplina || f.disciplina,
+        orcamento_base: 0,
+        valor_tendencia: null,
+        justificativa_tendencia: `Item não orçado, criado a partir do contrato ${contrato.id}`,
+        valor_contratado: 0,
+        saldo_a_contratar: 0,
+        valor_medido: 0,
+        saldo_medicao: 0,
+        status: 'A contratar',
+        categoria: normalizeCategoria(contrato.categoria, f.disciplina),
+        origem: 'nao_orcado',
+      };
+    });
+    return { orcamentos: [...novas, ...baseOrcamentos], novas };
+  };
+
+  // Cadastra rapidamente subdisciplinas digitadas no rateio/aditivo que ainda não existem no cadastro
+  const handleCriarSubdisciplinas = (refs: ReferenciaApropriacao[]) => {
+    setSubdisciplinas((prev) => {
+      const existentes = new Set(prev.map((s) => `${normalizeText(s.disciplina)}__${normalizeText(s.subdisciplina)}`));
+      const novas: Subdisciplina[] = [];
+      refs.forEach((r, i) => {
+        const disc = (r.disciplina || '').trim();
+        const sub = (r.subdisciplina || '').trim();
+        if (!disc || !sub) return;
+        const chave = `${normalizeText(disc)}__${normalizeText(sub)}`;
+        if (existentes.has(chave)) return;
+        existentes.add(chave);
+        const discInfo = disciplinas.find((d) => normalizeText(d.disciplina) === normalizeText(disc));
+        novas.push({
+          id: `SUB_${Date.now()}_${i}`,
+          disciplina: discInfo?.disciplina || disc.toUpperCase(),
+          cod_disciplina: discInfo?.codigo || disc.slice(0, 3).toUpperCase(),
+          subdisciplina: sub.toUpperCase(),
+          cod_subdisciplina: sub.slice(0, 4).toUpperCase(),
+        });
+      });
+      if (novas.length === 0) return prev;
+      const updated = [...prev, ...novas];
+      localStorage.setItem(STORAGE_KEY_SUBDISCIPLINAS, JSON.stringify(updated));
+      return updated;
+    });
+  };
+
   // --- CRUD CONTRATOS ---
   const handleSalvarContrato = (contratoData: Contrato | (NovoContrato & { id?: string })) => {
     let updated: Contrato[];
     let contratoSalvo: Contrato | undefined;
+    let medicoesBase: { lista: Medicao[]; alteradas: Medicao[] } = { lista: medicoes, alteradas: [] };
     if ('id' in contratoData && contratoData.id && contratos.some((c) => c.id === contratoData.id)) {
+      if ((contratoData.apropriacoes || []).length > 0) {
+        medicoesBase = congelarMedicoesDoContrato(contratos.find((c) => c.id === contratoData.id));
+      }
       // Editar existente
       updated = contratos.map((c) => {
         if (c.id === contratoData.id) {
           const novoValorContrato = Number(contratoData.valor_contrato);
           const totalAditivos = (c.aditivos || []).reduce((acc, a) => acc + (Number(a.valor) || 0), 0);
           const novoValorOriginal = novoValorContrato - totalAditivos > 0 ? novoValorContrato - totalAditivos : novoValorContrato;
-          const mod = {
+          let mod: Contrato = {
             ...c,
             ...contratoData,
             categoria: normalizeCategoria(contratoData.categoria || c.categoria, contratoData.disciplina || c.disciplina),
             valor_original: novoValorOriginal,
           };
+          if ((mod.apropriacoes || []).length > 0) {
+            // Congela o rateio dos aditivos proporcionais com as parcelas de ANTES desta edição:
+            // parcelas incluídas agora não recebem parte de aditivos passados.
+            const congelado = congelarRateioAditivos(
+              c,
+              getApropriacoesValidas(c).length ? null : getReferenciaPrincipalDoContrato(c, orcamentos, obras)
+            );
+            mod = garantirParcelasDasMedicoes(
+              garantirParcelasDosAditivos({ ...mod, aditivos: congelado.aditivos }),
+              medicoesBase.lista
+            );
+          }
           contratoSalvo = mod;
           return mod;
         }
@@ -363,6 +515,7 @@ export default function OrcamentosPage() {
         valor_original: contratoData.valor_contrato,
         valor_aditivos: 0,
         aditivos: [],
+        apropriacoes: contratoData.apropriacoes || [],
         valor_medido: 0,
         saldo_a_medir: contratoData.valor_contrato,
         percentual_medido: 0,
@@ -372,7 +525,11 @@ export default function OrcamentosPage() {
       contratoSalvo = novo;
       updated = [novo, ...contratos];
     }
-    const { recalcCt, recalcOrc } = salvarDados(medicoes, updated, orcamentos);
+    const { orcamentos: orcBase } = contratoSalvo
+      ? oferecerLinhasNaoOrcadas(contratoSalvo, orcamentos)
+      : { orcamentos };
+    const { recalcCt, recalcOrc } = salvarDados(medicoesBase.lista, updated, orcBase);
+    persistirMedicoesCongeladas(medicoesBase.alteradas);
     const idParaSalvar = contratoSalvo?.id;
     const contratoFinal = idParaSalvar ? recalcCt.find((c) => c.id === idParaSalvar) : contratoSalvo;
     if (contratoFinal) {
@@ -381,7 +538,7 @@ export default function OrcamentosPage() {
       );
       let orcsModified = false;
       const updatedOrcs = recalcOrc.map((item) => {
-        if (isContratoMatchOrcamento(contratoFinal, item, obras, recalcOrc)) {
+        if (getParticipacaoContrato(contratoFinal, item, obras, recalcOrc) > 0) {
           let newStatus = item.status;
           if (item.valor_contratado > 0 && (item.status === 'A contratar' || item.status === 'Em contratação' || item.status === 'Em cotação')) {
             newStatus = 'Contratado';
@@ -438,7 +595,7 @@ export default function OrcamentosPage() {
       if (contratoExcluido) {
         let orcsModified = false;
         const updatedOrcs = recalcOrc.map((item) => {
-          if (isContratoMatchOrcamento(contratoExcluido, item, obras, recalcOrc)) {
+          if (getParticipacaoContrato(contratoExcluido, item, obras, recalcOrc) > 0) {
             let newStatus = item.status;
             if (item.valor_contratado <= 0 && (item.status === 'Contratado' || item.status === 'Em contratação')) {
               newStatus = 'A contratar';
@@ -470,7 +627,8 @@ export default function OrcamentosPage() {
   };
 
   const handleSalvarAditivo = (contratoId: string, novoAditivo: Omit<AditivoContrato, 'id' | 'contrato_id'>) => {
-    const updated = contratos.map((c) => {
+    let contratoAlterado: Contrato | undefined;
+    let updated = contratos.map((c) => {
       if (c.id === contratoId) {
         const aditivos = c.aditivos || [];
         const aditivoCompleto: AditivoContrato = {
@@ -479,22 +637,60 @@ export default function OrcamentosPage() {
           contrato_id: contratoId,
         };
         const novosAditivos = [...aditivos, aditivoCompleto];
-        return {
-          ...c,
-          aditivos: novosAditivos,
-        };
+
+        // Aditivo direcionado: garante que a subdisciplina exista como parcela do contrato
+        let apropriacoes = c.apropriacoes ? [...c.apropriacoes] : [];
+        if (novoAditivo.apropriacao) {
+          if (getApropriacoesValidas(c).length === 0) {
+            // Contrato sem rateio: a parcela principal é a linha que o contrato já atende hoje
+            const principal = getReferenciaPrincipalDoContrato(c, orcamentos, obras);
+            const totalAditivosAtuais = aditivos.reduce((acc, a) => acc + (Number(a.valor) || 0), 0);
+            const valorOriginal = Number(c.valor_original) > 0
+              ? Number(c.valor_original)
+              : Math.max(0, (Number(c.valor_contrato) || 0) - totalAditivosAtuais);
+            apropriacoes = [
+              {
+                ...principal,
+                valor: valorOriginal,
+              },
+            ];
+          }
+          const chave = chaveApropriacao(novoAditivo.apropriacao);
+          if (!apropriacoes.some((a) => chaveApropriacao(a) === chave)) {
+            apropriacoes.push({ ...novoAditivo.apropriacao, valor: 0 });
+          }
+        }
+
+        contratoAlterado = { ...c, aditivos: novosAditivos, apropriacoes };
+        if (getApropriacoesValidas(contratoAlterado).length > 0) {
+          // Aditivo proporcional: a divisão é congelada com as parcelas existentes nesta data
+          contratoAlterado = garantirParcelasDosAditivos(congelarRateioAditivos(contratoAlterado));
+        }
+        return contratoAlterado;
       }
       return c;
     });
 
-    const { recalcCt, recalcOrc } = salvarDados(medicoes, updated, orcamentos);
+    // O aditivo muda os pesos das parcelas: congela antes o rateio das medições já realizadas
+    let medicoesBase: { lista: Medicao[]; alteradas: Medicao[] } = { lista: medicoes, alteradas: [] };
+    if (contratoAlterado && getApropriacoesValidas(contratoAlterado).length > 0) {
+      medicoesBase = congelarMedicoesDoContrato(contratos.find((c) => c.id === contratoId));
+      const comParcelas = garantirParcelasDasMedicoes(contratoAlterado, medicoesBase.lista);
+      contratoAlterado = comParcelas;
+      updated = updated.map((c) => (c.id === contratoId ? comParcelas : c));
+    }
+    const { orcamentos: orcBase } = contratoAlterado
+      ? oferecerLinhasNaoOrcadas(contratoAlterado, orcamentos)
+      : { orcamentos };
+    const { recalcCt, recalcOrc } = salvarDados(medicoesBase.lista, updated, orcBase);
+    persistirMedicoesCongeladas(medicoesBase.alteradas);
     const contratoFinal = recalcCt.find((c) => c.id === contratoId);
     if (contratoFinal) {
       saveContrato(contratoFinal).catch((err) =>
         console.warn('Erro ao salvar aditivo no banco de dados:', err)
       );
       const orcsAfetados = recalcOrc.filter((o) =>
-        isContratoMatchOrcamento(contratoFinal, o, obras, recalcOrc)
+        getParticipacaoContrato(contratoFinal, o, obras, recalcOrc) > 0
       );
       orcsAfetados.forEach((item) => {
         saveOrcamentoItem(item).catch((err) =>
@@ -505,6 +701,11 @@ export default function OrcamentosPage() {
   };
 
   const handleExcluirAditivo = (contratoId: string, aditivoId: string) => {
+    const cAntigo = contratos.find((c) => c.id === contratoId);
+    const medicoesBase =
+      cAntigo && getApropriacoesValidas(cAntigo).length > 0
+        ? congelarMedicoesDoContrato(cAntigo)
+        : { lista: medicoes, alteradas: [] as Medicao[] };
     const updated = contratos.map((c) => {
       if (c.id === contratoId && c.aditivos) {
         const novosAditivos = c.aditivos.filter((a) => a.id !== aditivoId);
@@ -516,14 +717,15 @@ export default function OrcamentosPage() {
       return c;
     });
 
-    const { recalcCt, recalcOrc } = salvarDados(medicoes, updated, orcamentos);
+    const { recalcCt, recalcOrc } = salvarDados(medicoesBase.lista, updated, orcamentos);
+    persistirMedicoesCongeladas(medicoesBase.alteradas);
     const contratoFinal = recalcCt.find((c) => c.id === contratoId);
     if (contratoFinal) {
       saveContrato(contratoFinal).catch((err) =>
         console.warn('Erro ao atualizar contrato após exclusão de aditivo no banco de dados:', err)
       );
       const orcsAfetados = recalcOrc.filter((o) =>
-        isContratoMatchOrcamento(contratoFinal, o, obras, recalcOrc)
+        getParticipacaoContrato(contratoFinal, o, obras, recalcOrc) > 0
       );
       orcsAfetados.forEach((item) => {
         saveOrcamentoItem(item).catch((err) =>
@@ -558,7 +760,7 @@ export default function OrcamentosPage() {
         console.warn('Erro ao registrar distrato no banco de dados:', err)
       );
       const orcsAfetados = recalcOrc.filter((o) =>
-        isContratoMatchOrcamento(contratoFinal, o, obras, recalcOrc)
+        getParticipacaoContrato(contratoFinal, o, obras, recalcOrc) > 0
       );
       orcsAfetados.forEach((item) => {
         saveOrcamentoItem(item).catch((err) =>
@@ -587,7 +789,7 @@ export default function OrcamentosPage() {
         console.warn('Erro ao reverter distrato no banco de dados:', err)
       );
       const orcsAfetados = recalcOrc.filter((o) =>
-        isContratoMatchOrcamento(contratoFinal, o, obras, recalcOrc)
+        getParticipacaoContrato(contratoFinal, o, obras, recalcOrc) > 0
       );
       orcsAfetados.forEach((item) => {
         saveOrcamentoItem(item).catch((err) =>
@@ -667,6 +869,7 @@ export default function OrcamentosPage() {
         status: statusFinal,
         nf: medicaoData.nf || null,
         data_pagamento: medicaoData.data_pagamento || null,
+        apropriacao: medicaoData.apropriacao || null,
       };
       medicaoSalva = novo;
       updated = [novo, ...medicoes];
@@ -682,7 +885,7 @@ export default function OrcamentosPage() {
           console.warn('Erro ao atualizar contrato após medição:', err)
         );
         const orcsAfetados = recalcOrc.filter((o) =>
-          isContratoMatchOrcamento(ctAfetado, o, obras, recalcOrc)
+          getParticipacaoContrato(ctAfetado, o, obras, recalcOrc) > 0
         );
         orcsAfetados.forEach((item) => {
           saveOrcamentoItem(item).catch((err) =>
@@ -708,7 +911,7 @@ export default function OrcamentosPage() {
             console.warn('Erro ao atualizar contrato após exclusão de medição:', err)
           );
           const orcsAfetados = recalcOrc.filter((o) =>
-            isContratoMatchOrcamento(ctAfetado, o, obras, recalcOrc)
+            getParticipacaoContrato(ctAfetado, o, obras, recalcOrc) > 0
           );
           orcsAfetados.forEach((item) => {
             saveOrcamentoItem(item).catch((err) =>
@@ -751,7 +954,7 @@ export default function OrcamentosPage() {
           console.warn('Erro ao atualizar contrato após mudança de status de medição:', err)
         );
         const orcsAfetados = recalcOrc.filter((o) =>
-          isContratoMatchOrcamento(ctAfetado, o, obras, recalcOrc)
+          getParticipacaoContrato(ctAfetado, o, obras, recalcOrc) > 0
         );
         orcsAfetados.forEach((item) => {
           saveOrcamentoItem(item).catch((err) =>
@@ -1428,6 +1631,8 @@ export default function OrcamentosPage() {
       <ContratoDetailModal
         contrato={selectedContratoDetail}
         medicoes={medicoes}
+        orcamentos={orcamentosCalculados}
+        obras={obras}
         isOpen={isDetailModalOpen}
         onClose={() => {
           setIsDetailModalOpen(false);
@@ -1452,10 +1657,12 @@ export default function OrcamentosPage() {
       <ContratoFormModal
         contratoParaEditar={contratoParaEditar}
         contratos={contratosRecalculados}
+        orcamentos={orcamentosCalculados}
         obras={obras}
         fornecedores={fornecedores}
         disciplinas={disciplinas}
         subdisciplinas={subdisciplinas}
+        onCriarSubdisciplinas={handleCriarSubdisciplinas}
         isOpen={isContratoModalOpen}
         onClose={() => {
           setIsContratoModalOpen(false);
@@ -1493,6 +1700,11 @@ export default function OrcamentosPage() {
 
       <AditivoModal
         contrato={contratoParaAditivo}
+        orcamentos={orcamentosCalculados}
+        obras={obras}
+        disciplinas={disciplinas}
+        subdisciplinas={subdisciplinas}
+        onCriarSubdisciplinas={handleCriarSubdisciplinas}
         isOpen={isAditivoModalOpen}
         onClose={() => {
           setIsAditivoModalOpen(false);

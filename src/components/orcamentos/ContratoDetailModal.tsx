@@ -4,11 +4,19 @@ import React, { useState, useMemo } from 'react';
 import {
   Contrato,
   Medicao,
+  ItemOrcamento,
+  Obra,
   STATUS_MEDICAO_COLORS,
   STATUS_CONTRATO_COLORS,
   getCategoriaBadgeClass,
 } from '@/types/orcamento';
-import { formatCurrency, formatPercent, formatDateBR, parseMesCompetencia } from '@/lib/orcamento-utils';
+import {
+  formatCurrency,
+  formatPercent,
+  formatDateBR,
+  parseMesCompetencia,
+  resolverApropriacoes,
+} from '@/lib/orcamento-utils';
 import { Button } from '@/components/ui/button';
 import {
   X,
@@ -27,11 +35,14 @@ import {
   TrendingUp,
   TrendingDown,
   ArrowUpDown,
+  Split,
 } from 'lucide-react';
 
 interface ContratoDetailModalProps {
   contrato: Contrato | null;
   medicoes: Medicao[];
+  orcamentos?: ItemOrcamento[];
+  obras?: Obra[];
   isOpen: boolean;
   onClose: () => void;
   onNovaMedicaoParaContrato: (contrato: Contrato) => void;
@@ -163,6 +174,8 @@ export function ContratoDetailModal({
   onAbrirDistrato,
   onExcluirAditivo,
   onReverterDistrato,
+  orcamentos = [],
+  obras = [],
 }: ContratoDetailModalProps) {
   const [activeTab, setActiveTab] = useState<'medicoes' | 'aditivos'>('medicoes');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
@@ -198,6 +211,7 @@ export function ContratoDetailModal({
   if (!isOpen || !contrato) return null;
 
   const pct = contrato.percentual_medido || 0;
+  const parcelasRateio = resolverApropriacoes(contrato, orcamentos, obras);
   const isDistratado = contrato.status === 'Distratado';
   const statusColor = STATUS_CONTRATO_COLORS[contrato.status || 'Ativo'] || STATUS_CONTRATO_COLORS['Ativo'];
   const aditivos = contrato.aditivos || [];
@@ -226,8 +240,10 @@ export function ContratoDetailModal({
               <h3 className="font-black text-neutral-900 dark:text-white text-base sm:text-lg break-words mt-1 leading-tight">
                 {contrato.empresa}
               </h3>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5 break-words">
-                Obra: <strong className="text-neutral-700 dark:text-neutral-200">{contrato.obra}</strong> | {contrato.disciplina} • {contrato.subdisciplina} {contrato.num_sienge ? `| Nº Sienge: ${contrato.num_sienge}` : ''}
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-words">
+                Obra: <strong className="text-slate-700 dark:text-slate-200">{contrato.obra}</strong> | {contrato.disciplina} •{' '}
+                {parcelasRateio.length > 0 ? `Rateado em ${parcelasRateio.length} subdisciplinas` : contrato.subdisciplina}{' '}
+                {contrato.num_sienge ? `| Nº Sienge: ${contrato.num_sienge}` : ''}
               </p>
             </div>
           </div>
@@ -340,6 +356,70 @@ export function ContratoDetailModal({
             />
           </div>
         </div>
+
+        {/* Apropriação (rateio) entre linhas do orçamento */}
+        {parcelasRateio.length > 0 && (
+          <details className="mx-3.5 sm:mx-5 mt-3 rounded-xl border border-slate-200 dark:border-brand-surface group" open>
+            <summary className="px-3 py-2 cursor-pointer text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 select-none">
+              <Split className="h-3.5 w-3.5 text-brand-accent" /> Apropriação por subdisciplina ({parcelasRateio.length})
+              <span className="ml-auto text-[10px] font-medium text-slate-500">
+                medido = medições da parcela + rateio das medições sem parcela
+              </span>
+            </summary>
+            <div className="overflow-x-auto max-h-48 overflow-y-auto border-t border-slate-100 dark:border-brand-surface">
+              <table className="w-full text-[11px]">
+                <thead className="text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-brand-deep sticky top-0">
+                  <tr>
+                    <th className="text-left font-semibold py-1.5 px-3">Subdisciplina</th>
+                    <th className="text-left font-semibold py-1.5 px-3">Linha do orçamento</th>
+                    <th className="text-right font-semibold py-1.5 px-3">Parcela original</th>
+                    <th className="text-right font-semibold py-1.5 px-3">Peso</th>
+                    <th className="text-right font-semibold py-1.5 px-3">Vigente</th>
+                    <th className="text-right font-semibold py-1.5 px-3">Medido</th>
+                    <th className="text-right font-semibold py-1.5 px-3">Saldo</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {parcelasRateio.map((p, i) => (
+                    <tr key={i} className="border-t border-slate-100 dark:border-brand-surface">
+                      <td className="py-1.5 px-3 font-semibold text-slate-800 dark:text-slate-200">
+                        {p.apropriacao.disciplina} › {p.apropriacao.subdisciplina}
+                      </td>
+                      <td className="py-1.5 px-3">
+                        {p.orcamento ? (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            {p.orcamento.subdisciplina}
+                            {p.orcamento.origem === 'nao_orcado' && (
+                              <span className="ml-1 inline-block whitespace-nowrap px-1 py-0.5 rounded text-[9px] font-bold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                                Não orçado
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold">
+                            <AlertTriangle className="h-3 w-3" /> Fora do orçamento
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-1.5 px-3 text-right font-mono">{formatCurrency(p.apropriacao.valor)}</td>
+                      <td className="py-1.5 px-3 text-right font-mono">{formatPercent(p.peso)}</td>
+                      <td className="py-1.5 px-3 text-right font-mono font-bold">{formatCurrency(p.vigente)}</td>
+                      <td
+                        className="py-1.5 px-3 text-right font-mono"
+                        title={`Direto ou rateio fixo: ${formatCurrency(p.medidoDireto)} | Rateio atual: ${formatCurrency(p.medido - p.medidoDireto)}`}
+                      >
+                        {formatCurrency(p.medido)}
+                      </td>
+                      <td className={`py-1.5 px-3 text-right font-mono ${p.medido > p.vigente + 0.01 ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}`}>
+                        {p.medido > p.vigente + 0.01 ? `-${formatCurrency(p.medido - p.vigente)}` : formatCurrency(p.saldo)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        )}
 
         {/* Navegação entre Abas do Contrato */}
         <div className="px-3.5 sm:px-5 pt-3 border-b border-neutral-200 dark:border-brand-surface flex items-center justify-between gap-2">
@@ -490,6 +570,24 @@ export function ContratoDetailModal({
                           <tr key={m.id} className="hover:bg-neutral-50 dark:hover:bg-brand-surface/30 transition-colors">
                             <td className="py-2 px-3 font-semibold text-neutral-900 dark:text-white max-w-[220px] break-words">
                               {m.etapa}
+                              {m.apropriacao && (
+                                <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-brand-accent/10 text-brand-accent-hover dark:text-brand-accent-light border border-brand-accent/30 align-middle">
+                                  {m.apropriacao.subdisciplina}
+                                </span>
+                              )}
+                              {!m.apropriacao && m.distribuicao && m.distribuicao.length > 0 && (
+                                <span
+                                  title={
+                                    'Rateio congelado (parcelas incluídas depois não recebem parte desta medição):\n' +
+                                    m.distribuicao
+                                      .map((d) => `${d.subdisciplina}: ${formatCurrency(Number(d.valor) || 0)}`)
+                                      .join('\n')
+                                  }
+                                  className="ml-1.5 inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-500/10 text-slate-600 dark:text-slate-300 border border-slate-500/30 align-middle cursor-help whitespace-nowrap"
+                                >
+                                  Rateio fixo ({m.distribuicao.length})
+                                </span>
+                              )}
                             </td>
                             <td className="py-2 px-3 text-center font-bold text-neutral-700 dark:text-neutral-300 font-mono">
                               {formatPercent(m.percentual)}
@@ -600,6 +698,28 @@ export function ContratoDetailModal({
                         <p className="text-neutral-700 dark:text-neutral-200 font-medium break-words mt-1">
                           {a.descricao}
                         </p>
+                        {a.valor !== 0 && (a.apropriacao || parcelasRateio.length > 0) && (
+                          <p className="text-[10px] mt-1 font-semibold text-brand-accent-hover dark:text-brand-accent-light">
+                            {a.apropriacao ? (
+                              `Direcionado: ${a.apropriacao.disciplina} › ${a.apropriacao.subdisciplina}`
+                            ) : a.distribuicao?.length ? (
+                              <span
+                                className="cursor-help underline decoration-dotted underline-offset-2"
+                                title={
+                                  'Divisão congelada na data do aditivo:\n' +
+                                  a.distribuicao
+                                    .map((d) => `${d.subdisciplina}: ${formatCurrency(Number(d.valor) || 0)}`)
+                                    .join('\n')
+                                }
+                              >
+                                Rateado em {a.distribuicao.length}{' '}
+                                {a.distribuicao.length === 1 ? 'parcela' : 'parcelas'} (divisão da data do aditivo)
+                              </span>
+                            ) : (
+                              'Rateado proporcionalmente'
+                            )}
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-3 shrink-0 self-end sm:self-center">

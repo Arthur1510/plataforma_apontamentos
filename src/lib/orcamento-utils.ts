@@ -1,6 +1,8 @@
 import {
   ItemOrcamento,
   Contrato,
+  ApropriacaoContrato,
+  ReferenciaApropriacao,
   Medicao,
   CurvaDesembolsoPonto,
   KpiOrcamento,
@@ -179,18 +181,54 @@ export function recalculateContratos(
   orcamentos?: ItemOrcamento[],
   obras?: Obra[]
 ): Contrato[] {
-  // Mapa de soma de medições realizadas por contrato
+  // Mapa de soma de medições realizadas por contrato (e por parcela de apropriação, quando informada)
   const medidoPorContrato: Record<string, number> = {};
+  const medidoPorContratoParcela: Record<string, Record<string, number>> = {};
 
   for (const m of medicoes) {
     if (m.status === 'Pago' || m.status === 'Medido' || m.status === 'A Pagar') {
       const cid = String(m.contrato_id).trim();
-      medidoPorContrato[cid] = (medidoPorContrato[cid] || 0) + (Number(m.valor_medicao) || 0);
+      const valor = Number(m.valor_medicao) || 0;
+      medidoPorContrato[cid] = (medidoPorContrato[cid] || 0) + valor;
+      if (m.apropriacao && (m.apropriacao.disciplina || m.apropriacao.subdisciplina)) {
+        const chave = chaveApropriacao(m.apropriacao);
+        if (!medidoPorContratoParcela[cid]) medidoPorContratoParcela[cid] = {};
+        medidoPorContratoParcela[cid][chave] = (medidoPorContratoParcela[cid][chave] || 0) + valor;
+      } else if (m.distribuicao?.length) {
+        // Rateio congelado: reparte pelas partes gravadas (escaladas, se o valor da medição mudou depois)
+        const somaPartes = m.distribuicao.reduce((acc, d) => acc + (Number(d.valor) || 0), 0);
+        if (somaPartes !== 0) {
+          if (!medidoPorContratoParcela[cid]) medidoPorContratoParcela[cid] = {};
+          for (const d of m.distribuicao) {
+            const parte = ((Number(d.valor) || 0) * valor) / somaPartes;
+            if (Math.abs(parte) < 0.005) continue;
+            const chave = chaveApropriacao(d);
+            medidoPorContratoParcela[cid][chave] = (medidoPorContratoParcela[cid][chave] || 0) + parte;
+          }
+        }
+      }
     }
   }
 
   return contratos.map((c) => {
     const valorMedido = medidoPorContrato[String(c.id).trim()] || 0;
+
+    // Medido direto por parcela: só conta parcelas que existem no rateio atual do contrato;
+    // o restante (sem parcela, ou parcela removida) é rateado proporcionalmente.
+    // Parcela com valor original zero continua válida se recebeu medição.
+    const chavesComMedicao = Object.keys(medidoPorContratoParcela[String(c.id).trim()] || {});
+    const chavesValidas = new Set(
+      getApropriacoesValidas({ ...c, chaves_com_medicao: chavesComMedicao }).map((a) => chaveApropriacao(a))
+    );
+    const medidoPorApropriacao: Record<string, number> = {};
+    let medidoDireto = 0;
+    Object.entries(medidoPorContratoParcela[String(c.id).trim()] || {}).forEach(([chave, valor]) => {
+      if (chavesValidas.has(chave)) {
+        medidoPorApropriacao[chave] = valor;
+        medidoDireto += valor;
+      }
+    });
+    const medidoSemApropriacao = Math.max(0, valorMedido - medidoDireto);
     
     // Aditivos
     const aditivos = c.aditivos || [];
@@ -257,7 +295,7 @@ export function recalculateContratos(
     if (orcamentos && orcamentos.length > 0) {
       const canonObra = getCanonicalObra(c.obra, obras);
       const orcsDaObra = orcamentos.filter((o) => getCanonicalObra(o.obra || o.nome_obra, obras) === canonObra);
-      const matchedOrc = orcsDaObra.find((o) => isContratoMatchOrcamento(c, o, obras, orcsDaObra));
+      const matchedOrc = getOrcamentoPrincipalDoContrato(c, orcsDaObra, obras);
       if (matchedOrc) {
         categoriaFinal = normalizeCategoria(matchedOrc.categoria, matchedOrc.disciplina);
       }
@@ -265,6 +303,9 @@ export function recalculateContratos(
 
     return {
       ...c,
+      medido_por_apropriacao: medidoPorApropriacao,
+      medido_sem_apropriacao: medidoSemApropriacao,
+      chaves_com_medicao: chavesComMedicao,
       categoria: categoriaFinal,
       valor_original: valorOriginal,
       valor_aditivos: totalAditivos,
@@ -374,8 +415,18 @@ export function isContratoMatchOrcamento(
     }
 
     // 1.5 Correspondência textual parcial na subdisciplina (ex: "ARQUITETURA LEGAL" e "LEGAL")
+    // Não vale se a obra já tem uma linha com a subdisciplina exata do contrato (evita contar em dobro,
+    // ex.: "HIDRÁULICA" e "HIDRÁULICA PLUVIAL", ou uma linha "Não orçado" criada para o contrato).
     if (cSub && oSub && (cSub.includes(oSub) || oSub.includes(cSub))) {
-      return true;
+      const temLinhaExata = allOrcamentosDaObra
+        ? allOrcamentosDaObra.some(
+            (item) =>
+              item.id !== o.id &&
+              normalizeText(item.disciplina) === cDisc &&
+              cleanTerm(item.subdisciplina) === cSub
+          )
+        : false;
+      return !temLinhaExata;
     }
 
     // Mesma disciplina com subdisciplinas diferentes e não correlacionadas
@@ -387,6 +438,401 @@ export function isContratoMatchOrcamento(
   if (cDisc && oSub && cDisc === oSub) return true;
 
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// APROPRIAÇÃO (RATEIO) DE CONTRATOS ENTRE LINHAS DO ORÇAMENTO
+// ---------------------------------------------------------------------------
+
+/**
+ * Chave normalizada de uma parcela (disciplina__subdisciplina), usada para ligar medições às parcelas
+ */
+export function chaveApropriacao(a: ReferenciaApropriacao): string {
+  const disc = normalizeText(a.disciplina);
+  const sub = cleanTerm(a.subdisciplina) || disc;
+  return `${disc}__${sub}`;
+}
+
+/**
+ * Parcelas de apropriação válidas (valor > 0) de um contrato
+ */
+// Chaves das parcelas que recebem valor de algum aditivo (direcionado ou com rateio congelado)
+export function getChavesReferenciadasPorAditivos(c: Pick<Contrato, 'aditivos'>): Set<string> {
+  const chaves = new Set<string>();
+  for (const ad of c.aditivos || []) {
+    if (ad.apropriacao) {
+      chaves.add(chaveApropriacao(ad.apropriacao));
+    } else if (ad.distribuicao?.length) {
+      ad.distribuicao.forEach((d) => {
+        if (Math.abs(Number(d.valor) || 0) > 0.005) chaves.add(chaveApropriacao(d));
+      });
+    }
+  }
+  return chaves;
+}
+
+export function getApropriacoesValidas(c: Contrato): ApropriacaoContrato[] {
+  // Uma parcela com valor original zero continua válida se algum aditivo destina valor a ela
+  const chavesComAditivo = getChavesReferenciadasPorAditivos(c);
+  (c.chaves_com_medicao || []).forEach((ch) => chavesComAditivo.add(ch));
+  return (c.apropriacoes || []).filter(
+    (a) =>
+      a &&
+      Boolean((a.disciplina || '').trim() || (a.subdisciplina || '').trim()) &&
+      (Number(a.valor) > 0 || (Number(a.valor) === 0 && chavesComAditivo.has(chaveApropriacao(a))))
+  );
+}
+
+/**
+ * Indica se o contrato usa apropriação (rateio) em vez do vínculo por nome
+ */
+export function hasApropriacoes(c: Contrato): boolean {
+  return getApropriacoesValidas(c).length > 0;
+}
+
+/**
+ * Resolve a linha do orçamento de destino de uma parcela de apropriação, dentro dos itens da obra.
+ * Ordem: correspondência exata (disciplina + subdisciplina) → linha genérica da disciplina → nenhuma.
+ * Não usa correspondência parcial de texto, para evitar contagem dupla.
+ */
+export function resolverLinhaApropriacao(
+  a: ReferenciaApropriacao,
+  orcsDaObra: ItemOrcamento[]
+): ItemOrcamento | null {
+  const aDisc = normalizeText(a.disciplina);
+  const aSub = cleanTerm(a.subdisciplina) || aDisc;
+  const daDisciplina = orcsDaObra.filter((o) => normalizeText(o.disciplina) === aDisc);
+
+  const exata = daDisciplina.find((o) => (cleanTerm(o.subdisciplina) || normalizeText(o.disciplina)) === aSub);
+  if (exata) return exata;
+
+  const generica = daDisciplina.find((o) => {
+    const sub = cleanTerm(o.subdisciplina);
+    return !sub || sub === aDisc;
+  });
+  return generica || null;
+}
+
+export interface ParcelaApropriacaoResolvida {
+  apropriacao: ApropriacaoContrato;
+  chave: string;
+  orcamento: ItemOrcamento | null; // null = fora do orçamento (sem linha correspondente)
+  peso: number; // 0 a 1 (valor da parcela / soma das parcelas)
+  vigente: number; // peso × valor vigente do contrato (aditivos/distrato rateados)
+  medidoDireto: number;
+  pesoMedicao: number; // fração das medições sem parcela que cabe a esta parcela // medições lançadas diretamente nesta parcela
+  medido: number; // medidoDireto + parte das medições sem parcela (só parcelas do escopo original)
+  saldo: number; // vigente - medido (mínimo 0)
+}
+
+/**
+ * Resolve todas as parcelas de apropriação de um contrato contra o orçamento da sua obra
+ */
+export function resolverApropriacoes(
+  c: Contrato,
+  orcamentos: ItemOrcamento[],
+  obras?: Obra[]
+): ParcelaApropriacaoResolvida[] {
+  const validas = getApropriacoesValidas(c);
+  if (validas.length === 0) return [];
+  const canon = getCanonicalObra(c.obra, obras);
+  const orcsDaObra = orcamentos.filter((o) => getCanonicalObra(o.obra || o.nome_obra, obras) === canon);
+  const medidoSemParcela = c.medido_sem_apropriacao ?? (Number(c.valor_medido) || 0);
+
+  // Valor de cada parcela antes do distrato: original + aditivos direcionados a ela
+  // + parte proporcional (pelo valor original) dos aditivos sem direção.
+  const chaves = validas.map((a) => chaveApropriacao(a));
+  const chavesSet = new Set(chaves);
+  const totalOriginal = validas.reduce((acc, a) => acc + Number(a.valor), 0);
+  const aditivoDirecionado: Record<string, number> = {};
+  let aditivoSemDirecao = 0;
+  for (const ad of c.aditivos || []) {
+    const valor = Number(ad.valor) || 0;
+    const chaveAd = ad.apropriacao ? chaveApropriacao(ad.apropriacao) : null;
+    if (chaveAd && chavesSet.has(chaveAd)) {
+      aditivoDirecionado[chaveAd] = (aditivoDirecionado[chaveAd] || 0) + valor;
+    } else if (!chaveAd && ad.distribuicao?.length) {
+      // Rateio congelado: cada parte vai para a sua parcela; parte sem parcela volta ao rateio proporcional
+      let distribuido = 0;
+      for (const d of ad.distribuicao) {
+        const ch = chaveApropriacao(d);
+        const v = Number(d.valor) || 0;
+        if (chavesSet.has(ch)) {
+          aditivoDirecionado[ch] = (aditivoDirecionado[ch] || 0) + v;
+          distribuido += v;
+        }
+      }
+      aditivoSemDirecao += valor - distribuido;
+    } else {
+      aditivoSemDirecao += valor;
+    }
+  }
+  const brutos = validas.map((a, i) => {
+    const pesoOriginal = totalOriginal > 0 ? Number(a.valor) / totalOriginal : 1 / validas.length;
+    return Math.max(0, Number(a.valor) + (aditivoDirecionado[chaves[i]] || 0) + pesoOriginal * aditivoSemDirecao);
+  });
+  const totalBruto = brutos.reduce((acc, v) => acc + v, 0);
+  // Medições sem parcela são rateadas só entre as parcelas do escopo original (valor original > 0):
+  // uma parcela nascida de aditivo recebe apenas as medições lançadas diretamente nela.
+  const brutosEscopoOriginal = validas.map((a, i) => (Number(a.valor) > 0 ? brutos[i] : 0));
+  const totalEscopoOriginal = brutosEscopoOriginal.reduce((acc, v) => acc + v, 0);
+
+  return validas.map((a, i) => {
+    const chave = chaves[i];
+    // Peso sobre o valor vigente; o valor vigente final do contrato (que já reflete distrato) é repartido por ele
+    const peso = totalBruto > 0 ? brutos[i] / totalBruto : 1 / validas.length;
+    const vigente = peso * (Number(c.valor_contrato) || 0);
+    const medidoDireto = c.medido_por_apropriacao?.[chave] || 0;
+    const pesoMedicao = totalEscopoOriginal > 0 ? brutosEscopoOriginal[i] / totalEscopoOriginal : peso;
+    const medido = medidoDireto + pesoMedicao * medidoSemParcela;
+    return {
+      apropriacao: a,
+      chave,
+      orcamento: resolverLinhaApropriacao(a, orcsDaObra),
+      peso,
+      vigente,
+      medidoDireto,
+      pesoMedicao,
+      medido,
+      saldo: Math.max(0, vigente - medido),
+    };
+  });
+}
+
+// Referência da linha que um contrato sem rateio atende hoje (usada ao convertê-lo em contrato rateado)
+export function getReferenciaPrincipalDoContrato(
+  c: Contrato,
+  orcamentos: ItemOrcamento[],
+  obras?: Obra[]
+): ReferenciaApropriacao {
+  const canon = getCanonicalObra(c.obra, obras);
+  const orcsDaObra = orcamentos.filter((o) => getCanonicalObra(o.obra || o.nome_obra, obras) === canon);
+  const principal = getOrcamentoPrincipalDoContrato(c, orcsDaObra, obras);
+  return {
+    disciplina: principal?.disciplina || c.disciplina,
+    subdisciplina: principal?.subdisciplina || c.subdisciplina || c.disciplina,
+  };
+}
+
+/**
+ * Congela o rateio dos aditivos proporcionais que ainda não têm distribuição gravada:
+ * reparte o valor pelas parcelas do escopo original existentes AGORA (peso pelo valor original).
+ * Contrato sem rateio: com `principal`, o aditivo inteiro fica na linha principal; sem, nada muda.
+ */
+export function congelarRateioAditivos(c: Contrato, principal?: ReferenciaApropriacao | null): Contrato {
+  const pendentes = (c.aditivos || []).filter(
+    (ad) => !ad.apropriacao && !ad.distribuicao?.length && Math.abs(Number(ad.valor) || 0) > 0.005
+  );
+  if (pendentes.length === 0) return c;
+
+  const escopo = getApropriacoesValidas(c).filter((a) => Number(a.valor) > 0);
+  let base: ApropriacaoContrato[];
+  if (escopo.length > 0) {
+    base = escopo;
+  } else if (principal) {
+    base = [{ ...principal, valor: 1 }];
+  } else {
+    return c;
+  }
+  const total = base.reduce((acc, a) => acc + Number(a.valor), 0);
+
+  const aditivos = (c.aditivos || []).map((ad) => {
+    if (!pendentes.includes(ad)) return ad;
+    const valor = Number(ad.valor) || 0;
+    let acumulado = 0;
+    const distribuicao = base.map((a, i) => {
+      const parte =
+        i === base.length - 1
+          ? Math.round((valor - acumulado) * 100) / 100
+          : Math.round(((valor * Number(a.valor)) / total) * 100) / 100;
+      acumulado += parte;
+      return { disciplina: a.disciplina, subdisciplina: a.subdisciplina, valor: parte };
+    });
+    return { ...ad, distribuicao };
+  });
+  return { ...c, aditivos };
+}
+
+/**
+ * Congela o rateio das medições REALIZADAS (Medido, A Pagar, Pago) sem parcela e ainda sem distribuição:
+ * grava quanto de cada uma cabe hoje a cada parcela. Chamar ANTES de mudar o rateio do contrato
+ * (com o contrato recalculado), para que parcelas incluídas depois não recebam parte do que já foi medido.
+ * Contrato sem rateio: com `principal`, a medição inteira fica na linha principal.
+ * Retorna só as medições alteradas.
+ */
+export function congelarRateioMedicoes(
+  c: Contrato,
+  medicoes: Medicao[],
+  orcamentos: ItemOrcamento[],
+  obras?: Obra[],
+  principal?: ReferenciaApropriacao | null
+): Medicao[] {
+  const cid = String(c.id).trim();
+  const pendentes = medicoes.filter(
+    (m) =>
+      String(m.contrato_id).trim() === cid &&
+      (m.status === 'Medido' || m.status === 'A Pagar' || m.status === 'Pago') &&
+      !(m.apropriacao && (m.apropriacao.disciplina || m.apropriacao.subdisciplina)) &&
+      !m.distribuicao?.length &&
+      Math.abs(Number(m.valor_medicao) || 0) > 0.005
+  );
+  if (pendentes.length === 0) return [];
+
+  let base: { ref: ReferenciaApropriacao; peso: number }[];
+  const parcelas = resolverApropriacoes(c, orcamentos, obras).filter((p) => p.pesoMedicao > 0);
+  if (parcelas.length > 0) {
+    base = parcelas.map((p) => ({ ref: p.apropriacao, peso: p.pesoMedicao }));
+  } else if (principal) {
+    base = [{ ref: principal, peso: 1 }];
+  } else {
+    return [];
+  }
+  const totalPeso = base.reduce((acc, b) => acc + b.peso, 0);
+
+  return pendentes.map((m) => {
+    const valor = Number(m.valor_medicao) || 0;
+    let acumulado = 0;
+    const distribuicao = base.map((b, i) => {
+      const parte =
+        i === base.length - 1
+          ? Math.round((valor - acumulado) * 100) / 100
+          : Math.round(((valor * b.peso) / totalPeso) * 100) / 100;
+      acumulado += parte;
+      return { disciplina: b.ref.disciplina, subdisciplina: b.ref.subdisciplina, valor: parte };
+    });
+    return { ...m, distribuicao };
+  });
+}
+
+// Garante que toda parcela que recebeu medição (direta ou congelada) exista no rateio
+export function garantirParcelasDasMedicoes(c: Contrato, medicoes: Medicao[]): Contrato {
+  if (!(c.apropriacoes || []).length) return c;
+  const cid = String(c.id).trim();
+  const existentes = new Set((c.apropriacoes || []).map((a) => chaveApropriacao(a)));
+  const faltantes: ApropriacaoContrato[] = [];
+  for (const m of medicoes) {
+    if (String(m.contrato_id).trim() !== cid) continue;
+    if (!(m.status === 'Medido' || m.status === 'A Pagar' || m.status === 'Pago')) continue;
+    const refs: ReferenciaApropriacao[] =
+      m.apropriacao && (m.apropriacao.disciplina || m.apropriacao.subdisciplina)
+        ? [m.apropriacao]
+        : (m.distribuicao || []).filter((d) => Math.abs(Number(d.valor) || 0) > 0.005);
+    for (const r of refs) {
+      const ch = chaveApropriacao(r);
+      if (!existentes.has(ch)) {
+        existentes.add(ch);
+        faltantes.push({ disciplina: r.disciplina, subdisciplina: r.subdisciplina, valor: 0 });
+      }
+    }
+  }
+  return faltantes.length ? { ...c, apropriacoes: [...(c.apropriacoes || []), ...faltantes] } : c;
+}
+
+// Garante que toda parcela que recebe valor de aditivo exista no rateio (com valor original 0, se faltar)
+export function garantirParcelasDosAditivos(c: Contrato): Contrato {
+  if (!(c.apropriacoes || []).length) return c;
+  const existentes = new Set((c.apropriacoes || []).map((a) => chaveApropriacao(a)));
+  const faltantes: ApropriacaoContrato[] = [];
+  for (const ad of c.aditivos || []) {
+    const refs: ReferenciaApropriacao[] = ad.apropriacao
+      ? [ad.apropriacao]
+      : (ad.distribuicao || []).filter((d) => Math.abs(Number(d.valor) || 0) > 0.005);
+    for (const r of refs) {
+      const ch = chaveApropriacao(r);
+      if (!existentes.has(ch)) {
+        existentes.add(ch);
+        faltantes.push({ disciplina: r.disciplina, subdisciplina: r.subdisciplina, valor: 0 });
+      }
+    }
+  }
+  return faltantes.length ? { ...c, apropriacoes: [...(c.apropriacoes || []), ...faltantes] } : c;
+}
+
+/**
+ * Valor medido do contrato que pertence a uma linha do orçamento.
+ * Com apropriação: medições lançadas na parcela vão inteiras para a linha da parcela;
+ * as sem parcela são rateadas pelo peso.
+ */
+export function getMedidoContratoNaLinha(
+  c: Contrato,
+  o: ItemOrcamento,
+  obras?: Obra[],
+  allOrcamentos?: ItemOrcamento[]
+): number {
+  if (!hasApropriacoes(c)) {
+    return isContratoMatchOrcamento(c, o, obras, allOrcamentos) ? Number(c.valor_medido) || 0 : 0;
+  }
+  const canon = getCanonicalObra(c.obra, obras);
+  if (getCanonicalObra(o.obra || o.nome_obra, obras) !== canon) return 0;
+  const universo = allOrcamentos && allOrcamentos.length > 0 ? allOrcamentos : [o];
+  return resolverApropriacoes(c, universo, obras)
+    .filter((p) => p.orcamento?.id === o.id)
+    .reduce((acc, p) => acc + p.medido, 0);
+}
+
+/**
+ * Fração (0 a 1) do contrato que pertence a uma linha do orçamento base.
+ * - Sem apropriação: 1 ou 0, pela regra de vínculo por nome (isContratoMatchOrcamento).
+ * - Com apropriação: soma dos pesos das parcelas cuja linha de destino é a linha informada.
+ */
+export function getParticipacaoContrato(
+  c: Contrato,
+  o: ItemOrcamento,
+  obras?: Obra[],
+  allOrcamentos?: ItemOrcamento[]
+): number {
+  if (!hasApropriacoes(c)) {
+    return isContratoMatchOrcamento(c, o, obras, allOrcamentos) ? 1 : 0;
+  }
+  const canon = getCanonicalObra(c.obra, obras);
+  if (getCanonicalObra(o.obra || o.nome_obra, obras) !== canon) return 0;
+
+  const universo = allOrcamentos && allOrcamentos.length > 0 ? allOrcamentos : [o];
+  return resolverApropriacoes(c, universo, obras)
+    .filter((p) => p.orcamento?.id === o.id)
+    .reduce((acc, p) => acc + p.peso, 0);
+}
+
+/**
+ * Linha do orçamento "principal" do contrato (maior parcela, ou a do vínculo por nome).
+ * Usada para herdar a categoria do pacote orçamentário.
+ */
+export function getOrcamentoPrincipalDoContrato(
+  c: Contrato,
+  orcsDaObra: ItemOrcamento[],
+  obras?: Obra[]
+): ItemOrcamento | undefined {
+  if (hasApropriacoes(c)) {
+    const parcelas = resolverApropriacoes(c, orcsDaObra, obras)
+      .filter((p) => p.orcamento)
+      .sort((a, b) => b.peso - a.peso);
+    return parcelas[0]?.orcamento || undefined;
+  }
+  return orcsDaObra.find((o) => isContratoMatchOrcamento(c, o, obras, orcsDaObra));
+}
+
+/**
+ * Subdisciplinas do contrato que não têm linha correspondente no orçamento da obra.
+ * - Com apropriação: parcelas sem linha (nem específica nem genérica da disciplina).
+ * - Sem apropriação: o próprio contrato, se o vínculo por nome não encontrar nenhuma linha.
+ */
+export function getLinhasNaoOrcadasDoContrato(
+  c: Contrato,
+  orcamentos: ItemOrcamento[],
+  obras?: Obra[]
+): ReferenciaApropriacao[] {
+  const canon = getCanonicalObra(c.obra, obras);
+  const orcsDaObra = orcamentos.filter((o) => getCanonicalObra(o.obra || o.nome_obra, obras) === canon);
+  if (hasApropriacoes(c)) {
+    const vistos = new Set<string>();
+    return resolverApropriacoes(c, orcsDaObra, obras)
+      .filter((p) => !p.orcamento)
+      .filter((p) => (vistos.has(p.chave) ? false : (vistos.add(p.chave), true)))
+      .map((p) => ({ disciplina: p.apropriacao.disciplina, subdisciplina: p.apropriacao.subdisciplina }));
+  }
+  if (!c.disciplina) return [];
+  const temLinha = orcsDaObra.some((o) => isContratoMatchOrcamento(c, o, obras, orcsDaObra));
+  return temLinha ? [] : [{ disciplina: c.disciplina, subdisciplina: c.subdisciplina || c.disciplina }];
 }
 
 /**
@@ -413,9 +859,10 @@ export function recalculateOrcamentos(
     let valorMedido = 0;
 
     for (const c of contratos) {
-      if (isContratoMatchOrcamento(c, o, obras, itensDaObra)) {
-        valorContratado += Number(c.valor_contrato) || 0;
-        valorMedido += Number(c.valor_medido) || 0;
+      const participacao = getParticipacaoContrato(c, o, obras, itensDaObra);
+      if (participacao > 0) {
+        valorContratado += participacao * (Number(c.valor_contrato) || 0);
+        valorMedido += getMedidoContratoNaLinha(c, o, obras, itensDaObra);
       }
     }
 
@@ -431,10 +878,17 @@ export function recalculateOrcamentos(
     const isCancelado = statusAtual === 'Cancelado';
     const isContratado = statusAtual === 'Contratado';
 
-    const hasCustomTendencia =
+    // valor_tendencia guarda apenas a tendência MANUAL. Versões anteriores gravavam ali o valor contratado
+    // do momento, que depois ficava "congelado". Limpeza sem perda: numa linha contratada, uma tendência sem
+    // justificativa e menor ou igual ao contratado não altera nenhum cálculo, então é descartada.
+    const justificativa = (o.justificativa_tendencia || '').trim();
+    const tendenciaInformada =
       o.valor_tendencia !== undefined &&
       o.valor_tendencia !== null &&
       Number(o.valor_tendencia) >= 0;
+    const tendenciaLegadaCongelada =
+      tendenciaInformada && isContratado && !justificativa && Number(o.valor_tendencia) <= valorContratado;
+    const hasCustomTendencia = tendenciaInformada && !tendenciaLegadaCongelada;
 
     let valorTendencia = 0;
     let saldoAContratar = 0;
@@ -462,7 +916,8 @@ export function recalculateOrcamentos(
       valor_contratado: valorContratado,
       saldo_a_contratar: saldoAContratar,
       saldo_tendencia: saldoAContratar,
-      valor_tendencia: hasCustomTendencia ? Number(o.valor_tendencia) : (isContratado ? valorContratado : null),
+      valor_tendencia: hasCustomTendencia ? Number(o.valor_tendencia) : null,
+      tendencia_efetiva: valorTendencia,
       justificativa_tendencia: o.justificativa_tendencia || null,
       valor_medido: valorMedido,
       saldo_medicao: saldoMedicao,
@@ -488,22 +943,25 @@ export function getAditivosSummaryByOrcamento(
   obras?: Obra[],
   allOrcamentosDaObra?: ItemOrcamento[]
 ): ResumoAditivosOrcamento {
-  const matched = contratos.filter((c) => isContratoMatchOrcamento(c, o, obras, allOrcamentosDaObra));
   let totalAditivos = 0;
   let qtdAditivos = 0;
   let valorOriginalTotal = 0;
+  let contratosCount = 0;
 
-  for (const c of matched) {
-    totalAditivos += Number(c.valor_aditivos) || 0;
+  for (const c of contratos) {
+    const participacao = getParticipacaoContrato(c, o, obras, allOrcamentosDaObra);
+    if (participacao <= 0) continue;
+    contratosCount += 1;
+    totalAditivos += participacao * (Number(c.valor_aditivos) || 0);
     qtdAditivos += (c.aditivos || []).length;
-    valorOriginalTotal += Number(c.valor_original ?? c.valor_contrato) || 0;
+    valorOriginalTotal += participacao * (Number(c.valor_original ?? c.valor_contrato) || 0);
   }
 
   return {
     totalAditivos,
     qtdAditivos,
     valorOriginalTotal,
-    contratosCount: matched.length,
+    contratosCount,
   };
 }
 
@@ -740,7 +1198,7 @@ export function calculateKpis(
   // Mapa de categoria por contrato: se o contrato estiver vinculado a um pacote orçamentário, herda sua categoria
   const catPorContrato: Record<string, CategoriaContrato> = {};
   ctsDaObra.forEach((c) => {
-    const matchedOrc = orcsDaObra.find((o) => isContratoMatchOrcamento(c, o, obras, orcsDaObra));
+    const matchedOrc = getOrcamentoPrincipalDoContrato(c, orcsDaObra, obras);
     if (matchedOrc) {
       catPorContrato[c.id] = normalizeCategoria(matchedOrc.categoria, matchedOrc.disciplina);
     } else {

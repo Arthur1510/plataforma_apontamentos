@@ -216,14 +216,23 @@ export interface ItemOrcamento {
   orcamento_base: number;
   valor_contratado: number;
   saldo_a_contratar: number;
-  valor_tendencia?: number | null; // Custo Final Previsto / Tendência de Contratação
+  valor_tendencia?: number | null; // Tendência MANUAL (informada pelo usuário); null = sem ajuste manual
+  tendencia_efetiva?: number; // Derivado: tendência considerada no cálculo (manual, contratado ou base)
   justificativa_tendencia?: string | null; // Premissa / Justificativa da Tendência
   saldo_tendencia?: number; // Saldo a contratar considerando a tendência (Tendência - Contratado)
   valor_medido: number;
   saldo_medicao: number;
   categoria: CategoriaContrato;
   status: StatusOrcamento;
+  origem?: OrigemItemOrcamento; // ausente = 'orcado'
 }
+
+/**
+ * Origem da linha do orçamento:
+ * - 'orcado': linha prevista no orçamento base
+ * - 'nao_orcado': criada a partir de um contrato/aditivo sem linha correspondente (base R$ 0, vira estouro)
+ */
+export type OrigemItemOrcamento = 'orcado' | 'nao_orcado';
 
 export type NovoItemOrcamento = Omit<
   ItemOrcamento,
@@ -250,6 +259,10 @@ export interface AditivoContrato {
   descricao: string;
   novo_prazo?: string | null;
   criado_em?: string;
+  apropriacao?: ReferenciaApropriacao | null; // aditivo direcionado a uma parcela; null/ausente = rateio proporcional
+  // Rateio proporcional congelado na data do aditivo: quanto foi para cada parcela que existia naquele momento.
+  // Parcelas incluídas depois não recebem parte deste aditivo.
+  distribuicao?: ApropriacaoContrato[] | null;
 }
 
 export interface DistratoInfo {
@@ -260,17 +273,40 @@ export interface DistratoInfo {
   observacoes?: string;
 }
 
+/**
+ * Parcela de apropriação (rateio) de um contrato entre linhas do orçamento base.
+ * O valor é uma parcela do valor ORIGINAL do contrato; aditivos, distrato e medições
+ * são distribuídos proporcionalmente ao peso de cada parcela.
+ */
+export interface ApropriacaoContrato {
+  disciplina: string;
+  subdisciplina: string;
+  valor: number;
+}
+
+/**
+ * Referência a uma parcela de apropriação (usada pela medição para indicar a subdisciplina medida)
+ */
+export interface ReferenciaApropriacao {
+  disciplina: string;
+  subdisciplina: string;
+}
+
 export interface Contrato {
   id: string;
   num_sienge: string;
   empresa: string;
   obra: string;
-  disciplina: string;
+  disciplina: string; // disciplina principal (usada em listagens/exportações)
   subdisciplina: string;
   valor_contrato: number;
   valor_original?: number;
   valor_aditivos?: number;
   aditivos?: AditivoContrato[];
+  apropriacoes?: ApropriacaoContrato[]; // vazio/ausente = vínculo por nome (comportamento padrão)
+  medido_por_apropriacao?: Record<string, number>; // Derivado: medido direto por parcela (chave disciplina__subdisciplina)
+  medido_sem_apropriacao?: number; // Derivado: medido sem parcela definida (rateado proporcionalmente)
+  chaves_com_medicao?: string[]; // Derivado: parcelas que receberam medição (direta ou rateio congelado)
   valor_medido: number;
   saldo_a_medir: number;
   percentual_medido: number; // 0 a 1
@@ -296,6 +332,10 @@ export interface Medicao {
   status: StatusMedicao;
   nf?: string | null;
   data_pagamento?: string | null; // ISO YYYY-MM-DD
+  apropriacao?: ReferenciaApropriacao | null; // parcela medida; null/ausente = rateio proporcional entre as parcelas
+  // Rateio congelado de uma medição realizada sem parcela: quanto foi para cada parcela existente quando o
+  // rateio do contrato mudou depois dela. Parcelas incluídas depois não recebem parte desta medição.
+  distribuicao?: ApropriacaoContrato[] | null;
 }
 
 export type NovaMedicao = Omit<Medicao, 'id'>;
